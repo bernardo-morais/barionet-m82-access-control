@@ -1,0 +1,15 @@
+# Device/runtime configuration
+config.json
+
+# Generated Flexa packages
+*.zip
+
+# Logs
+*.log
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# VS Code local settings
+.vscode/

@@ -1,0 +1,10 @@
+{
+  "name": "ACCESS_CONTROL",
+  "entryPoint": "/usr/bin/lua main.lua",
+  "daemon": true,
+  "minFwVersion": "2.4.0",
+  "sdf": {
+    "file": "config/sdf.json",
+    "tabName": "Access Control"
+  }
+}
