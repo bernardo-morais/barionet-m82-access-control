@@ -112,8 +112,8 @@ end
 -- TEST
 -- ------------------------------------------------------------------
 
-local badge_id = "0008352059"
-local door = 3
+local badge_id = "9999999999"
+local door = 1
 local reader = 1
 
 

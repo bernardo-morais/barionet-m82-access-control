@@ -1,6 +1,81 @@
 local socket = require("socket")
 local cjson = require("cjson")
 
+local DATABASE_FILE = "access.csv"
+
+local function split_csv_line(line)
+    local fields = {}
+
+    for field in string.gmatch(line, "([^,]+)") do
+        fields[#fields + 1] = field
+    end
+
+    return fields
+end
+
+
+local function load_access_database()
+    local database = {}
+
+    local file = io.open(DATABASE_FILE, "r")
+
+    if not file then
+        print("Could not open access database")
+        return nil
+    end
+
+    local first_line = true
+
+    for line in file:lines() do
+        if first_line then
+            first_line = false
+        else
+            local fields = split_csv_line(line)
+
+            local badge_id = fields[1]
+
+            database[badge_id] = {
+                name = fields[2],
+                door1 = fields[3],
+                door2 = fields[4],
+                door3 = fields[5],
+                door4 = fields[6]
+            }
+        end
+    end
+
+    file:close()
+
+    return database
+end
+
+
+local function is_authorized(database, badge_id, door)
+    local badge = database[badge_id]
+
+    if not badge then
+        return false
+    end
+
+    local door_field = "door" .. tostring(door)
+    local permission = badge[door_field]
+
+    if permission == "1" then
+        return true
+    end
+
+    return false
+end
+
+local database = load_access_database()
+
+if not database then
+    print("Failed to load access database")
+    return
+end
+
+print("Access database loaded successfully")
+
 local PORT = 8080
 
 local server = assert(socket.bind("*", PORT))
@@ -129,10 +204,25 @@ while true do
 
             status = "200 OK"
 
-            response_body = cjson.encode({
-                result = "allow"
-            })
+            local authorized = is_authorized(database, badge_id, door)
 
+            if authorized then
+                
+                print("Authorization result: ALLOW")
+
+                response_body = cjson.encode({
+                    result = "allow"
+                })
+            else
+                
+                print("Authorization result: DENY")
+
+                response_body = cjson.encode({
+                    result = "deny"
+                })
+
+            end
+            
         end
 
 
