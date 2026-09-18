@@ -6,7 +6,7 @@ local socket = require("socket")
 
 local DEVICE = "/dev/wiegand0"
 local CONFIG_FILE = "config.json"
-local DATABASE_FILE = "access.csv"
+local DATABASE_FILE = "/mnt/data/access_control/access.csv"
 
 local DEFAULT_CONFIG = {
     role = "slave",
@@ -272,15 +272,41 @@ end
 -- ------------------------------------------------------------------
 
 local function split_csv_line(line)
+    line = line:gsub("\r$", "")
+
     local fields = {}
 
-    for field in string.gmatch(line, "([^,]+)") do
+     for field in (line .. ","):gmatch("(.-),") do
         fields[#fields + 1] = field
     end
 
     return fields
 end
 
+local function ensure_access_database()
+    os.execute("mkdir -p /mnt/data/access_control")
+
+    local file = io.open(DATABASE_FILE, "r")
+
+    if file then
+        file:close()
+        return true
+    end
+
+    file = io.open(DATABASE_FILE, "w")
+
+    if not file then
+        log("Could not create access database")
+        return false
+    end
+
+    file:write("badge_id,name,door1,door2,door3,door4\n")
+    file:close()
+
+    log("Access database created")
+
+    return true
+end
 
 local function load_access_database()
     local database = {}
@@ -317,6 +343,76 @@ local function load_access_database()
     return database
 end
 
+local function save_access_database(database)
+    local temp_file_name = DATABASE_FILE .. ".tmp"
+
+    local badge_ids = {}
+
+    for badge_id in pairs(database) do
+        badge_ids[#badge_ids + 1] = badge_id
+    end
+
+    table.sort(badge_ids)
+
+    -- For now, names containing commas or line breaks are rejected
+    -- because the current CSV parser is intentionally simple.
+    for _, badge_id in ipairs(badge_ids) do
+        local badge = database[badge_id]
+        local name = tostring(badge.name or "")
+
+        if name:find("[,\r\n]") then
+            log(
+                "Could not save database: invalid character in badge name "
+                .. badge_id
+            )
+
+            return false
+        end
+    end
+
+    local file = io.open(temp_file_name, "w")
+
+    if not file then
+        log("Could not open temporary access database for writing")
+        return false
+    end
+
+    file:write(
+        "badge_id,name,door1,door2,door3,door4\n"
+    )
+
+    for _, badge_id in ipairs(badge_ids) do
+        local badge = database[badge_id]
+
+        file:write(
+            badge_id .. ","
+            .. tostring(badge.name or "") .. ","
+            .. tostring(badge.door1 or "0") .. ","
+            .. tostring(badge.door2 or "0") .. ","
+            .. tostring(badge.door3 or "0") .. ","
+            .. tostring(badge.door4 or "0") .. "\n"
+        )
+    end
+
+    file:close()
+
+    local success, error_message =
+        os.rename(temp_file_name, DATABASE_FILE)
+
+    if not success then
+        os.remove(temp_file_name)
+
+        log(
+            "Could not replace access database: "
+            .. tostring(error_message)
+        )
+
+        return false
+    end
+
+    return true
+end
+
 
 local function is_authorized(database, badge_id, door)
     local badge = database[badge_id]
@@ -335,9 +431,33 @@ local function is_authorized(database, badge_id, door)
     return false
 end
 
+local function get_badges_list(database)
+    local badges = {}
+
+    if not database then
+        return badges
+    end
+
+    for badge_id, badge in pairs(database) do
+        badges[#badges + 1] = {
+            badge_id = badge_id,
+            name = badge.name,
+            door1 = badge.door1,
+            door2 = badge.door2,
+            door3 = badge.door3,
+            door4 = badge.door4
+        }
+    end
+
+    return badges
+end
+
 local database = nil
 
 if CONFIG.role == "master" then
+
+    ensure_access_database()
+    
     database = load_access_database()
 
     if database then
@@ -434,75 +554,186 @@ local function handle_authorization_client(client)
     local status
     local response_body
 
-    if method ~= "POST"
-        or path ~= "/api/v1/access/check" then
+    if method == "OPTIONS" then
+        status = "204 No Content"
+        response_body = ""
+    elseif method == "GET"
+        and path == "/api/v1/badges" then
+        status = "200 OK"
+
+        local badges = get_badges_list(database)
+
+        response_body = cjson.encode(badges)
+    elseif method == "POST"
+        and path == "/api/v1/badges/update" then
+        if not request_data then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "invalid json"
+            })
+        else
+            local update_badge_id =
+                tostring(request_data.badge_id or "")
+
+            local update_name =
+                tostring(request_data.name or "")
+
+            local door1 =
+                tostring(request_data.door1 or "")
+
+            local door2 =
+                tostring(request_data.door2 or "")
+
+            local door3 =
+                tostring(request_data.door3 or "")
+
+            local door4 =
+                tostring(request_data.door4 or "")
+
+            local valid_permissions =
+                (door1 == "0" or door1 == "1")
+                and (door2 == "0" or door2 == "1")
+                and (door3 == "0" or door3 == "1")
+                and (door4 == "0" or door4 == "1")
+
+            if not database then
+                status = "500 Internal Server Error"
+
+                response_body = cjson.encode({
+                    error = "database unavailable"
+                })
+            elseif not database[update_badge_id] then
+                status = "404 Not Found"
+
+                response_body = cjson.encode({
+                    error = "badge not found"
+                })
+            elseif update_name:find("[,\r\n]") then
+                status = "400 Bad Request"
+
+                response_body = cjson.encode({
+                    error = "name cannot contain commas or line breaks"
+                })
+            elseif not valid_permissions then
+                status = "400 Bad Request"
+
+                response_body = cjson.encode({
+                    error = "invalid door permissions"
+                })
+            else
+                local old_badge =
+                    database[update_badge_id]
+
+                database[update_badge_id] = {
+                    name = update_name,
+                    door1 = door1,
+                    door2 = door2,
+                    door3 = door3,
+                    door4 = door4
+                }
+
+                if save_access_database(database) then
+                    status = "200 OK"
+
+                    response_body = cjson.encode({
+                        result = "saved"
+                    })
+
+                    log(
+                        "Badge updated: "
+                        .. update_badge_id
+                    )
+                else
+                    database[update_badge_id] =
+                        old_badge
+
+                    status = "500 Internal Server Error"
+
+                    response_body = cjson.encode({
+                        error = "could not save database"
+                    })
+                end
+            end
+        end
+    elseif method == "POST"
+        and path == "/api/v1/access/check" then
+        if api_key ~= CONFIG.api_key then
+            status = "401 Unauthorized"
+
+            response_body = cjson.encode({
+                error = "invalid api key"
+            })
+        elseif not request_data then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "invalid json"
+            })
+        elseif badge_id == nil
+            or door == nil
+            or reader == nil then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "missing required fields"
+            })
+        else
+            status = "200 OK"
+
+            local authorized = false
+
+            if database then
+                authorized =
+                    is_authorized(
+                        database,
+                        badge_id,
+                        door
+                    )
+            end
+
+            if authorized then
+                log(
+                    "Remote access: ALLOW - badge "
+                    .. tostring(badge_id)
+                    .. ", door "
+                    .. tostring(door)
+                    .. ", reader "
+                    .. tostring(reader)
+                )
+
+                response_body = cjson.encode({
+                    result = "allow"
+                })
+            else
+                log(
+                    "Remote access: DENY - badge "
+                    .. tostring(badge_id)
+                    .. ", door "
+                    .. tostring(door)
+                    .. ", reader "
+                    .. tostring(reader)
+                )
+
+                response_body = cjson.encode({
+                    result = "deny"
+                })
+            end
+        end
+    else
         status = "404 Not Found"
 
         response_body = cjson.encode({
             error = "not found"
         })
-    elseif api_key ~= CONFIG.api_key then
-        status = "401 Unauthorized"
-
-        response_body = cjson.encode({
-            error = "invalid api key"
-        })
-    elseif not request_data then
-        status = "400 Bad Request"
-
-        response_body = cjson.encode({
-            error = "invalid json"
-        })
-    elseif badge_id == nil
-        or door == nil
-        or reader == nil then
-        status = "400 Bad Request"
-
-        response_body = cjson.encode({
-            error = "missing required fields"
-        })
-    else
-        status = "200 OK"
-
-        local authorized = false
-
-        if database then
-            authorized =
-                is_authorized(database, badge_id, door)
-        end
-
-        if authorized then
-            log(
-                "Remote access: ALLOW - badge "
-                .. tostring(badge_id)
-                .. ", door "
-                .. tostring(door)
-                .. ", reader "
-                .. tostring(reader)
-            )
-
-            response_body = cjson.encode({
-                result = "allow"
-            })
-        else
-            log(
-                "Remote access: DENY - badge "
-                .. tostring(badge_id)
-                .. ", door "
-                .. tostring(door)
-                .. ", reader "
-                .. tostring(reader)
-            )
-
-            response_body = cjson.encode({
-                result = "deny"
-            })
-        end
     end
 
     local response =
         "HTTP/1.1 " .. status .. "\r\n" ..
         "Content-Type: application/json\r\n" ..
+        "Access-Control-Allow-Origin: *\r\n" ..
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ..
+        "Access-Control-Allow-Headers: Content-Type, X-API-Key\r\n" ..
         "Content-Length: " .. #response_body .. "\r\n" ..
         "Connection: close\r\n" ..
         "\r\n" ..

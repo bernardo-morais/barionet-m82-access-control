@@ -1,0 +1,98 @@
+<!doctype html>
+<html>
+
+<head>
+	<meta charset="utf-8">
+	<title>Cards</title>
+</head>
+
+<body>
+	<h1>Barionet M82 Access Control</h1>
+
+	<p>Cards web interface is working.</p>
+
+	<table border="1">
+		<thead>
+			<tr>
+				<th>Badge ID</th>
+				<th>Name</th>
+				<th>Door 1</th>
+				<th>Door 2</th>
+				<th>Door 3</th>
+				<th>Door 4</th>
+				<th>Action</th>
+			</tr>
+		</thead>
+		<tbody id="cards-table">
+		</tbody>
+	</table>
+
+	<script>
+		fetch("http://" + window.location.hostname + ":8080/api/v1/badges")
+			.then(function (response) {
+				return response.json();
+			})
+			.then(function (badges) {
+				const table = document.getElementById("cards-table");
+
+				badges.forEach(function (badge) {
+					const row = document.createElement("tr");
+
+					row.innerHTML =
+						"<td class='badge-id'></td>" +
+						"<td><input type='text' class='badge-name'></td>" +
+						"<td><input type='checkbox' class='door1'></td>" +
+						"<td><input type='checkbox' class='door2'></td>" +
+						"<td><input type='checkbox' class='door3'></td>" +
+						"<td><input type='checkbox' class='door4'></td>" +
+						"<td><button class='save-button'>Save</button></td>";
+
+					row.querySelector(".badge-id").textContent = badge.badge_id;
+					row.querySelector(".badge-name").value = badge.name;
+
+					row.querySelector(".door1").checked = badge.door1 === "1";
+					row.querySelector(".door2").checked = badge.door2 === "1";
+					row.querySelector(".door3").checked = badge.door3 === "1";
+					row.querySelector(".door4").checked = badge.door4 === "1";
+
+					row.querySelector(".save-button").addEventListener("click", function () {
+						const updatedBadge = {
+							badge_id: badge.badge_id,
+							name: row.querySelector(".badge-name").value,
+							door1: row.querySelector(".door1").checked ? "1" : "0",
+							door2: row.querySelector(".door2").checked ? "1" : "0",
+							door3: row.querySelector(".door3").checked ? "1" : "0",
+							door4: row.querySelector(".door4").checked ? "1" : "0"
+						};
+
+						fetch(
+							"http://" + window.location.hostname + ":8080/api/v1/badges/update",
+							{
+								method: "POST",
+								headers: {
+									"Content-Type": "application/json"
+								},
+								body: JSON.stringify(updatedBadge)
+							}
+						)
+							.then(function (response) {
+								return response.json();
+							})
+							.then(function (result) {
+								console.log("Save response:", result);
+							})
+							.catch(function (error) {
+								console.error("Error saving badge:", error);
+							});
+					});
+
+					table.appendChild(row);
+				});
+			})
+			.catch(function (error) {
+				console.error("Error loading badges:", error);
+			});
+	</script>
+</body>
+
+</html>
