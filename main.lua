@@ -6,6 +6,7 @@ local socket = require("socket")
 
 local DEVICE = "/dev/wiegand0"
 local CONFIG_FILE = "config.json"
+local DATABASE_FILE = "access.csv"
 
 local DEFAULT_CONFIG = {
     role = "slave",
@@ -235,7 +236,7 @@ local function request_authorization(badge_id, door, reader)
 
 
     local _, response_body =
-    response:match("^(.-)\r\n\r\n(.*)$")
+        response:match("^(.-)\r\n\r\n(.*)$")
 
 
     if not response_body then
@@ -265,6 +266,250 @@ local function request_authorization(badge_id, door, reader)
 
 
     return false
+end
+-- ------------------------------------------------------------------
+-- ACCESS DATABASE
+-- ------------------------------------------------------------------
+
+local function split_csv_line(line)
+    local fields = {}
+
+    for field in string.gmatch(line, "([^,]+)") do
+        fields[#fields + 1] = field
+    end
+
+    return fields
+end
+
+
+local function load_access_database()
+    local database = {}
+
+    local file = io.open(DATABASE_FILE, "r")
+
+    if not file then
+        log("Could not open access database")
+        return nil
+    end
+
+    local first_line = true
+
+    for line in file:lines() do
+        if first_line then
+            first_line = false
+        else
+            local fields = split_csv_line(line)
+
+            local badge_id = fields[1]
+
+            database[badge_id] = {
+                name = fields[2],
+                door1 = fields[3],
+                door2 = fields[4],
+                door3 = fields[5],
+                door4 = fields[6]
+            }
+        end
+    end
+
+    file:close()
+
+    return database
+end
+
+
+local function is_authorized(database, badge_id, door)
+    local badge = database[badge_id]
+
+    if not badge then
+        return false
+    end
+
+    local door_field = "door" .. tostring(door)
+    local permission = badge[door_field]
+
+    if permission == "1" then
+        return true
+    end
+
+    return false
+end
+
+local database = nil
+
+if CONFIG.role == "master" then
+    database = load_access_database()
+
+    if database then
+        log("Access database loaded successfully")
+    else
+        log("Failed to load access database")
+    end
+end
+
+local function start_authorization_server()
+    local server, error_message =
+        socket.bind("*", CONFIG.master_port)
+
+    if not server then
+        log(
+            "Could not start authorization server: "
+            .. tostring(error_message)
+        )
+        return nil
+    end
+
+    server:settimeout(0)
+
+    log(
+        "Authorization API listening on port "
+        .. tostring(CONFIG.master_port)
+    )
+
+    return server
+end
+
+local function handle_authorization_client(client)
+    client:settimeout(5)
+
+    local request_line = client:receive("*l")
+
+    if not request_line then
+        client:close()
+        return
+    end
+
+    local headers = {}
+
+    while true do
+        local line = client:receive("*l")
+
+        if not line or line == "" then
+            break
+        end
+
+        local name, value =
+            line:match("^([^:]+):%s*(.*)$")
+
+        if name and value then
+            headers[name:lower()] = value
+        end
+    end
+
+    local method, path, http_version =
+        request_line:match("^(%S+)%s+(%S+)%s+(%S+)$")
+
+    local api_key = headers["x-api-key"]
+
+    local content_length =
+        tonumber(headers["content-length"]) or 0
+
+    local body = ""
+
+    if content_length > 0 then
+        body = client:receive(content_length) or ""
+    end
+
+    local request_data = nil
+
+    if body ~= "" then
+        local ok, decoded =
+            pcall(cjson.decode, body)
+
+        if ok then
+            request_data = decoded
+        end
+    end
+
+    local badge_id
+    local door
+    local reader
+
+    if request_data then
+        badge_id = request_data.badge_id
+        door = request_data.door
+        reader = request_data.reader
+    end
+
+    local status
+    local response_body
+
+    if method ~= "POST"
+        or path ~= "/api/v1/access/check" then
+        status = "404 Not Found"
+
+        response_body = cjson.encode({
+            error = "not found"
+        })
+    elseif api_key ~= CONFIG.api_key then
+        status = "401 Unauthorized"
+
+        response_body = cjson.encode({
+            error = "invalid api key"
+        })
+    elseif not request_data then
+        status = "400 Bad Request"
+
+        response_body = cjson.encode({
+            error = "invalid json"
+        })
+    elseif badge_id == nil
+        or door == nil
+        or reader == nil then
+        status = "400 Bad Request"
+
+        response_body = cjson.encode({
+            error = "missing required fields"
+        })
+    else
+        status = "200 OK"
+
+        local authorized = false
+
+        if database then
+            authorized =
+                is_authorized(database, badge_id, door)
+        end
+
+        if authorized then
+            log(
+                "Remote access: ALLOW - badge "
+                .. tostring(badge_id)
+                .. ", door "
+                .. tostring(door)
+                .. ", reader "
+                .. tostring(reader)
+            )
+
+            response_body = cjson.encode({
+                result = "allow"
+            })
+        else
+            log(
+                "Remote access: DENY - badge "
+                .. tostring(badge_id)
+                .. ", door "
+                .. tostring(door)
+                .. ", reader "
+                .. tostring(reader)
+            )
+
+            response_body = cjson.encode({
+                result = "deny"
+            })
+        end
+    end
+
+    local response =
+        "HTTP/1.1 " .. status .. "\r\n" ..
+        "Content-Type: application/json\r\n" ..
+        "Content-Length: " .. #response_body .. "\r\n" ..
+        "Connection: close\r\n" ..
+        "\r\n" ..
+        response_body
+
+    client:send(response)
+    client:close()
 end
 -- ------------------------------------------------------------------
 -- FRAME PROCESSING
@@ -315,6 +560,23 @@ local function process(buf)
         else
             log("Access: DENY")
         end
+    elseif CONFIG.role == "master" then
+        local door = CONFIG.door_number
+        local reader = 1
+
+        if not database then
+            log("Access: DENY - database unavailable")
+            return
+        end
+
+        local authorized = is_authorized(database, badge_id, door)
+
+        if authorized then
+            log("Access: ALLOW")
+            open_access()
+        else
+            log("Access: DENY")
+        end
     end
 end
 
@@ -327,6 +589,48 @@ local function main()
 
     log("Monitoring " .. DEVICE)
     log("Configured role: " .. tostring(CONFIG.role) .. ", door: " .. tostring(CONFIG.door_number))
+
+    local authorization_server = nil
+
+    if CONFIG.role == "master" then
+        authorization_server = start_authorization_server()
+
+        if not authorization_server then
+            log("Failed to start authorization API")
+        end
+    end
+
+    local authorization_poller = nil
+
+    if authorization_server then
+        local server_fd = authorization_server:getfd()
+
+        authorization_poller =
+            assert(uv.new_poll(server_fd))
+
+        authorization_poller:start(
+            "r",
+            function(err, events)
+                if err then
+                    log(
+                        "Authorization server poll error: "
+                        .. tostring(err)
+                    )
+                    return
+                end
+
+                if events
+                    and events:find("r", 1, true) then
+                    local client =
+                        authorization_server:accept()
+
+                    if client then
+                        handle_authorization_client(client)
+                    end
+                end
+            end
+        )
+    end
 
     local poller = assert(uv.new_poll(fd))
 
