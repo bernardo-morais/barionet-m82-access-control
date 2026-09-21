@@ -413,6 +413,31 @@ local function save_access_database(database)
     return true
 end
 
+local function learn_badge(database, badge_id)
+
+    if database[badge_id] then
+        return true
+    end
+
+    database[badge_id] = {
+        name = "",
+        door1 = "1",
+        door2 = "1",
+        door3 = "1",
+        door4 = "1"
+    }
+
+    if not save_access_database(database) then
+        database[badge_id] = nil
+        log("Could not learn badge: " .. badge_id)
+        return false
+    end
+
+    log("Badge learned: " .. badge_id)
+
+    return true
+end
+
 
 local function is_authorized(database, badge_id, door)
     local badge = database[badge_id]
@@ -429,6 +454,26 @@ local function is_authorized(database, badge_id, door)
     end
 
     return false
+end
+
+local function check_badge_access(database, badge_id, door)
+
+    if not database[badge_id] then
+
+        if CONFIG.learning_mode then
+
+            local learned = learn_badge(database, badge_id)
+
+            if not learned then
+                return false
+            end
+
+        else
+            return false
+        end
+    end
+
+    return is_authorized(database, badge_id, door)
 end
 
 local function get_badges_list(database)
@@ -709,7 +754,7 @@ local function handle_authorization_client(client)
 
             if database then
                 authorized =
-                    is_authorized(
+                    check_badge_access(
                         database,
                         badge_id,
                         door
@@ -825,7 +870,7 @@ local function process(buf)
             return
         end
 
-        local authorized = is_authorized(database, badge_id, door)
+        local authorized = check_badge_access(database, badge_id, door)
 
         if authorized then
             log("Access: ALLOW")
