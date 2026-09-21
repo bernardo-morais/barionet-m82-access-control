@@ -11,6 +11,8 @@
 
 	<p>Cards web interface is working.</p>
 
+	<button id="download-csv">Download CSV</button>
+
 	<table border="1">
 		<thead>
 			<tr>
@@ -45,7 +47,10 @@
 						"<td><input type='checkbox' class='door2'></td>" +
 						"<td><input type='checkbox' class='door3'></td>" +
 						"<td><input type='checkbox' class='door4'></td>" +
-						"<td><button class='save-button'>Save</button></td>";
+						"<td>" +
+						"<button class='save-button'>Save</button>" +
+						"<span class='save-status'></span>" +
+						"</td>";
 
 					row.querySelector(".badge-id").textContent = badge.badge_id;
 					row.querySelector(".badge-name").value = badge.name;
@@ -56,6 +61,10 @@
 					row.querySelector(".door4").checked = badge.door4 === "1";
 
 					row.querySelector(".save-button").addEventListener("click", function () {
+
+						const status = row.querySelector(".save-status");
+						status.textContent = "Saving...";
+
 						const updatedBadge = {
 							badge_id: badge.badge_id,
 							name: row.querySelector(".badge-name").value,
@@ -79,9 +88,14 @@
 								return response.json();
 							})
 							.then(function (result) {
-								console.log("Save response:", result);
+								if (result.result === "saved") {
+									status.textContent = "Saved successfully!";
+								} else {
+									status.textContent = "Save failed!";
+								}
 							})
 							.catch(function (error) {
+								status.textContent = "Save failed!";
 								console.error("Error saving badge:", error);
 							});
 					});
@@ -92,6 +106,13 @@
 			.catch(function (error) {
 				console.error("Error loading badges:", error);
 			});
+
+		document.getElementById("download-csv").addEventListener("click", function () {
+			const url = "http://" + window.location.hostname +
+				":8080/api/v1/badges/download";
+
+			window.location.href = url;
+		});
 	</script>
 </body>
 

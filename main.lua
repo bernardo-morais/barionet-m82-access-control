@@ -457,7 +457,7 @@ local database = nil
 if CONFIG.role == "master" then
 
     ensure_access_database()
-    
+
     database = load_access_database()
 
     if database then
@@ -553,10 +553,34 @@ local function handle_authorization_client(client)
 
     local status
     local response_body
+    local response_content_type = "application/json"
+    local response_disposition = ""
 
     if method == "OPTIONS" then
         status = "204 No Content"
         response_body = ""
+
+    elseif method == "GET"
+        and path == "/api/v1/badges/download" then
+
+        local file = io.open(DATABASE_FILE, "rb")
+
+    if not file then
+        status = "500 Internal Server Error"
+
+        response_body = cjson.encode({
+            error = "could not open access database"
+        })
+    else
+        response_body = file:read("*a")
+        file:close()
+
+        status = "200 OK"
+        response_content_type = "text/csv"
+        response_disposition =
+            'Content-Disposition: attachment; filename="access.csv"\r\n'
+    end
+
     elseif method == "GET"
         and path == "/api/v1/badges" then
         status = "200 OK"
@@ -730,7 +754,8 @@ local function handle_authorization_client(client)
 
     local response =
         "HTTP/1.1 " .. status .. "\r\n" ..
-        "Content-Type: application/json\r\n" ..
+        "Content-Type: " .. response_content_type .. "\r\n" ..
+        response_disposition ..
         "Access-Control-Allow-Origin: *\r\n" ..
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ..
         "Access-Control-Allow-Headers: Content-Type, X-API-Key\r\n" ..
