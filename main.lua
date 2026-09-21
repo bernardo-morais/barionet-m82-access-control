@@ -18,7 +18,7 @@ local DEFAULT_CONFIG = {
     reader1_enabled = true,
     reader2_enabled = true,
     door_mode = "secured_both_sides",
-    unlock_time_ms = 3000,
+    unlock_time_ms = 5000,
     door_contact_enabled = true,
     door_contact_active_state = "open",
     alarm_relay_enabled = true,
@@ -106,26 +106,19 @@ end
 
 local function open_access()
     local success, error_message = pcall(function()
-        -- Read current relay state.
-        local relay = io.open(RELAY1_VALUE, "r")
+
+        local relay = io.open(RELAY1_VALUE, "w")
 
         if not relay then
-            error("Could not open relay file for reading")
+            error("Could not open relay file for writing")
         end
 
-        local current_state = relay:read("*l")
+        relay:write("1")
         relay:close()
 
-        -- Toggle the state.
-        local new_state
+        log("Relay activated")
 
-        if current_state == "0" then
-            new_state = "1"
-        elseif current_state == "1" then
-            new_state = "0"
-        else
-            error("Invalid relay state: " .. tostring(current_state))
-        end
+        uv.sleep(CONFIG.unlock_time_ms)
 
         relay = io.open(RELAY1_VALUE, "w")
 
@@ -133,10 +126,10 @@ local function open_access()
             error("Could not open relay file for writing")
         end
 
-        relay:write(new_state)
+        relay:write("0")
         relay:close()
 
-        log("Relay changed from " .. current_state .. " to " .. new_state)
+        log("Relay deactivated")
     end)
 
     if not success then
