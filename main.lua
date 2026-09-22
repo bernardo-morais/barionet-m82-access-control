@@ -79,6 +79,62 @@ local function log(message)
 end
 
 -- ------------------------------------------------------------------
+-- MASTER RAM EVENT LOG
+-- ------------------------------------------------------------------
+
+local MASTER_EVENTS = {}
+local MAX_MASTER_EVENTS = 500
+
+local function record_master_event(event)
+    if CONFIG.role ~= "master" then
+        return
+    end
+
+    event.timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+
+    MASTER_EVENTS[#MASTER_EVENTS + 1] = event
+
+    if #MASTER_EVENTS > MAX_MASTER_EVENTS then
+        table.remove(MASTER_EVENTS, 1)
+    end
+end
+
+local function csv_escape(value)
+    if value == nil then
+        return ""
+    end
+
+    value = tostring(value)
+
+    if value:find('[,"\r\n]') then
+        value = '"' .. value:gsub('"', '""') .. '"'
+    end
+
+    return value
+end
+
+local function get_master_log_csv()
+    local lines = {
+        "timestamp,event_type,door,reader,badge_id,name,result,source_device"
+    }
+
+    for _, event in ipairs(MASTER_EVENTS) do
+        lines[#lines + 1] = table.concat({
+            csv_escape(event.timestamp),
+            csv_escape(event.event_type),
+            csv_escape(event.door),
+            csv_escape(event.reader),
+            csv_escape(event.badge_id),
+            csv_escape(event.name),
+            csv_escape(event.result),
+            csv_escape(event.source_device)
+        }, ",")
+    end
+
+    return table.concat(lines, "\n") .. "\n"
+end
+
+-- ------------------------------------------------------------------
 -- WIEGAND UTILITIES
 -- ------------------------------------------------------------------
 
@@ -106,7 +162,6 @@ end
 
 local function open_access()
     local success, error_message = pcall(function()
-
         local relay = io.open(RELAY1_VALUE, "w")
 
         if not relay then
@@ -269,7 +324,7 @@ local function split_csv_line(line)
 
     local fields = {}
 
-     for field in (line .. ","):gmatch("(.-),") do
+    for field in (line .. ","):gmatch("(.-),") do
         fields[#fields + 1] = field
     end
 
@@ -407,7 +462,6 @@ local function save_access_database(database)
 end
 
 local function learn_badge(database, badge_id)
-
     if database[badge_id] then
         return true
     end
@@ -450,17 +504,13 @@ local function is_authorized(database, badge_id, door)
 end
 
 local function check_badge_access(database, badge_id, door)
-
     if not database[badge_id] then
-
         if CONFIG.learning_mode then
-
             local learned = learn_badge(database, badge_id)
 
             if not learned then
                 return false
             end
-
         else
             return false
         end
@@ -493,7 +543,6 @@ end
 local database = nil
 
 if CONFIG.role == "master" then
-
     ensure_access_database()
 
     database = load_access_database()
@@ -597,28 +646,25 @@ local function handle_authorization_client(client)
     if method == "OPTIONS" then
         status = "204 No Content"
         response_body = ""
-
     elseif method == "GET"
         and path == "/api/v1/badges/download" then
-
         local file = io.open(DATABASE_FILE, "rb")
 
-    if not file then
-        status = "500 Internal Server Error"
+        if not file then
+            status = "500 Internal Server Error"
 
-        response_body = cjson.encode({
-            error = "could not open access database"
-        })
-    else
-        response_body = file:read("*a")
-        file:close()
+            response_body = cjson.encode({
+                error = "could not open access database"
+            })
+        else
+            response_body = file:read("*a")
+            file:close()
 
-        status = "200 OK"
-        response_content_type = "text/csv"
-        response_disposition =
+            status = "200 OK"
+            response_content_type = "text/csv"
+            response_disposition =
             'Content-Disposition: attachment; filename="access.csv"\r\n'
-    end
-
+        end
     elseif method == "GET"
         and path == "/api/v1/badges" then
         status = "200 OK"
@@ -626,6 +672,28 @@ local function handle_authorization_client(client)
         local badges = get_badges_list(database)
 
         response_body = cjson.encode(badges)
+    elseif method == "GET"
+        and path == "/api/v1/log" then
+        status = "200 OK"
+
+        if #MASTER_EVENTS == 0 then
+            response_body = "[]"
+        else
+            response_body = cjson.encode(MASTER_EVENTS)
+        end
+
+    elseif method == "GET"
+        and path == "/api/v1/log/download" then
+
+            status = "200 OK"
+
+            response_body = get_master_log_csv()
+
+            response_content_type = "text/csv"
+
+            response_disposition =
+            'Content-Disposition: attachment; filename="master_address_log.csv"\r\n'
+
     elseif method == "POST"
         and path == "/api/v1/badges/update" then
         if not request_data then
@@ -764,6 +832,19 @@ local function handle_authorization_client(client)
                     .. tostring(reader)
                 )
 
+                record_master_event({
+                    event_type = "access_allowed",
+                    door = door,
+                    reader = reader,
+                    badge_id = tostring(badge_id),
+                    name = database
+                        and database[tostring(badge_id)]
+                        and database[tostring(badge_id)].name
+                        or "",
+                    result = "allow",
+                    source_device = "door" .. tostring(door)
+                })
+
                 response_body = cjson.encode({
                     result = "allow"
                 })
@@ -776,6 +857,19 @@ local function handle_authorization_client(client)
                     .. ", reader "
                     .. tostring(reader)
                 )
+
+                record_master_event({
+                    event_type = "access_denied",
+                    door = door,
+                    reader = reader,
+                    badge_id = tostring(badge_id),
+                    name = database
+                        and database[tostring(badge_id)]
+                        and database[tostring(badge_id)].name
+                        or "",
+                    result = "deny",
+                    source_device = "door" .. tostring(door)
+                })
 
                 response_body = cjson.encode({
                     result = "deny"
@@ -867,9 +961,34 @@ local function process(buf)
 
         if authorized then
             log("Access: ALLOW")
+
+            record_master_event({
+                event_type = "access_allowed",
+                door = door,
+                reader = reader,
+                badge_id = badge_id,
+                name = database[badge_id]
+                    and database[badge_id].name
+                    or "",
+                result = "allow",
+                source_device = "door" .. tostring(door)
+            })
+
             open_access()
         else
             log("Access: DENY")
+
+            record_master_event({
+                event_type = "access_denied",
+                door = door,
+                reader = reader,
+                badge_id = badge_id,
+                name = database[badge_id]
+                    and database[badge_id].name
+                    or "",
+                result = "deny",
+                source_device = "door" .. tostring(door)
+            })
         end
     end
 end
