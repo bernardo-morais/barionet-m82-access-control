@@ -58,38 +58,6 @@
                     {
                       "c_type": "param",
                       "c_data": {
-                        "label": "Master port",
-                        "key": "master_port",
-                        "var_type": "number",
-                        "type": "number",
-                        "type_properties": {
-                          "widget": "input",
-                          "min": 1,
-                          "max": 65535,
-                          "step": 1
-                        },
-                        "default_value": 8080,
-                        "required": true
-                      }
-                    },
-                    {
-                      "c_type": "param",
-                      "c_data": {
-                        "label": "API key",
-                        "key": "api_key",
-                        "var_type": "string",
-                        "type": "password",
-                        "type_properties": {
-                          "widget": "input",
-                          "regexp": ".+"
-                        },
-                        "default_value": "example-secret-key",
-                        "required": true
-                      }
-                    },
-                    {
-                      "c_type": "param",
-                      "c_data": {
                         "label": "Use HTTPS",
                         "key": "use_https",
                         "var_type": "boolean",
@@ -98,74 +66,6 @@
                           "widget": "toggle"
                         },
                         "default_value": false
-                      }
-                    },
-                    {
-                      "c_type": "param",
-                      "c_data": {
-                        "label": "Reader 1 enabled",
-                        "key": "reader1_enabled",
-                        "var_type": "boolean",
-                        "type": "boolean",
-                        "type_properties": {
-                          "widget": "toggle"
-                        },
-                        "default_value": true
-                      }
-                    },
-                    {
-                      "c_type": "param",
-                      "c_data": {
-                        "label": "Reader 2 enabled",
-                        "key": "reader2_enabled",
-                        "var_type": "boolean",
-                        "type": "boolean",
-                        "type_properties": {
-                          "widget": "toggle"
-                        },
-                        "default_value": true
-                      }
-                    },
-                    {
-                      "c_type": "param",
-                      "c_data": {
-                        "label": "Door mode",
-                        "key": "door_mode",
-                        "var_type": "string",
-                        "type": "selection",
-                        "type_properties": {
-                          "widget": "select",
-                          "options": [
-                            {
-                              "value": "single_sided",
-                              "label": "Single sided"
-                            },
-                            {
-                              "value": "secured_both_sides",
-                              "label": "Secured both sides"
-                            }
-                          ]
-                        },
-                        "default_value": "secured_both_sides",
-                        "required": true
-                      }
-                    },
-                    {
-                      "c_type": "param",
-                      "c_data": {
-                        "label": "Unlock time",
-                        "key": "unlock_time_ms",
-                        "var_type": "number",
-                        "type": "number",
-                        "type_properties": {
-                          "widget": "input",
-                          "min": 0,
-                          "max": 600000,
-                          "step": 100,
-                          "units": "ms"
-                        },
-                        "default_value": 3000,
-                        "required": true
                       }
                     },
                     {
@@ -238,7 +138,6 @@
                         "default_value": false
                       }
                     },
-
                     {
                       "c_type": "param",
                       "c_data": {
@@ -252,7 +151,6 @@
                         "default_value": true
                       }
                     },
-
                     {
                       "c_type": "param",
                       "c_data": {
@@ -264,14 +162,114 @@
                           "widget": "input",
                           "regexp": "^https?://.+$"
                         },
-                        "default_value": "http://192.168.20.68:3100",
-                        "placeholder": "http://192.168.20.68:3100",
+                        "default_value": "http://192.168.1.200:3100",
+                        "placeholder": "http://192.168.1.200:3100",
                         "required": true
                       }
                     }
                   ]
                 }
               ]
+            }
+          },
+          {
+            "c_type": "param",
+            "c_data": {
+              "label": "API key",
+              "key": "api_key",
+              "var_type": "string",
+              "type": "password",
+              "type_properties": {
+                "widget": "input",
+                "regexp": ".+"
+              },
+              "default_value": "example-secret-key",
+              "required": true
+            }
+          },
+          {
+            "c_type": "param",
+            "c_data": {
+              "label": "Master port",
+              "key": "master_port",
+              "var_type": "number",
+              "type": "number",
+              "type_properties": {
+                "widget": "input",
+                "min": 1,
+                "max": 65535,
+                "step": 1
+              },
+              "default_value": 8080,
+              "required": true
+            }
+          },
+          {
+            "c_type": "param",
+            "c_data": {
+              "label": "Reader 1 enabled",
+              "key": "reader1_enabled",
+              "var_type": "boolean",
+              "type": "boolean",
+              "type_properties": {
+                "widget": "toggle"
+              },
+              "default_value": true
+            }
+          },
+          {
+            "c_type": "param",
+            "c_data": {
+              "label": "Reader 2 enabled",
+              "key": "reader2_enabled",
+              "var_type": "boolean",
+              "type": "boolean",
+              "type_properties": {
+                "widget": "toggle"
+              },
+              "default_value": true
+            }
+          },
+          {
+            "c_type": "param",
+            "c_data": {
+              "label": "Door mode",
+              "key": "door_mode",
+              "var_type": "string",
+              "type": "selection",
+              "type_properties": {
+                "widget": "select",
+                "options": [
+                  {
+                    "value": "single_sided",
+                    "label": "Single sided"
+                  },
+                  {
+                    "value": "secured_both_sides",
+                    "label": "Secured both sides"
+                  }
+                ]
+              },
+              "default_value": "secured_both_sides",
+              "required": true
+            }
+          },
+          {
+            "c_type": "param",
+            "c_data": {
+              "label": "Unlock time",
+              "key": "unlock_time_ms",
+              "var_type": "number",
+              "type": "number",
+              "type_properties": {
+                "widget": "input",
+                "min": 0,
+                "max": 600000,
+                "step": 100,
+                "units": "ms"
+              },
+              "default_value": 3000,
+              "required": true
             }
           },
           {

@@ -18,7 +18,7 @@ local DEFAULT_CONFIG = {
     reader1_enabled = true,
     reader2_enabled = true,
     door_mode = "secured_both_sides",
-    unlock_time_ms = 5000,
+    unlock_time_ms = 3000,
     door_contact_enabled = true,
     door_contact_active_state = "open",
     alarm_relay_enabled = true,
@@ -67,6 +67,7 @@ end
 
 local CONFIG = load_config()
 local RELAY1_VALUE = "/sys/kernel/bm82/relays/1/value"
+local RELAY_TIMER = uv.new_timer()
 
 
 local function log(message)
@@ -269,18 +270,27 @@ local function open_access()
 
         log("Relay activated")
 
-        uv.sleep(CONFIG.unlock_time_ms)
+        -- Restart the timer whenever access is granted.
+        RELAY_TIMER:stop()
 
-        relay = io.open(RELAY1_VALUE, "w")
+        RELAY_TIMER:start(CONFIG.unlock_time_ms, 0, function()
+            local timer_success, timer_error = pcall(function()
+                local relay_off = io.open(RELAY1_VALUE, "w")
 
-        if not relay then
-            error("Could not open relay file for writing")
-        end
+                if not relay_off then
+                    error("Could not open relay file for writing")
+                end
 
-        relay:write("0")
-        relay:close()
+                relay_off:write("0")
+                relay_off:close()
 
-        log("Relay deactivated")
+                log("Relay deactivated")
+            end)
+
+            if not timer_success then
+                log("Relay control error: " .. tostring(timer_error))
+            end
+        end)
     end)
 
     if not success then
@@ -777,7 +787,7 @@ local function handle_authorization_client(client)
         response_content_type = "text/csv"
 
         response_disposition =
-        'Content-Disposition: attachment; filename="master_address_log.csv"\r\n'
+        'Content-Disposition: attachment; filename="master_log.csv"\r\n'
     elseif method == "POST"
         and path == "/api/v1/badges/update" then
         if not request_data then
