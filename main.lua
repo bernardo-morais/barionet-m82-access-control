@@ -85,18 +85,114 @@ end
 local MASTER_EVENTS = {}
 local MAX_MASTER_EVENTS = 500
 
+-- ------------------------------------------------------------------
+-- LOKI EVENT QUEUE
+-- ------------------------------------------------------------------
+
+local LOKI_QUEUE = {}
+local MAX_LOKI_QUEUE = 100
+local LAST_LOKI_SECOND = nil
+local LOKI_SEQUENCE = 0
+
 local function record_master_event(event)
     if CONFIG.role ~= "master" then
         return
     end
 
-    event.timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    local now = os.time()
+    event.timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ", now)
 
+    -- Keep the event in the master RAM log.
     MASTER_EVENTS[#MASTER_EVENTS + 1] = event
 
     if #MASTER_EVENTS > MAX_MASTER_EVENTS then
         table.remove(MASTER_EVENTS, 1)
     end
+
+    -- Queue the event for Loki when logging is enabled.
+    if CONFIG.loki_enabled then
+        if #LOKI_QUEUE >= MAX_LOKI_QUEUE then
+            table.remove(LOKI_QUEUE, 1)
+        end
+
+        if now == LAST_LOKI_SECOND then
+            LOKI_SEQUENCE = LOKI_SEQUENCE + 1
+        else
+            LAST_LOKI_SECOND = now
+            LOKI_SEQUENCE = 0
+        end
+
+        LOKI_QUEUE[#LOKI_QUEUE + 1] = {
+            event = event,
+            timestamp_ns = tostring(now) .. string.format("%09d", LOKI_SEQUENCE)
+        }
+    end
+end
+
+local function build_loki_payload(item)
+    return cjson.encode({
+        streams = {
+            {
+                stream = {
+                    app = "access_control",
+                    source = "m82"
+                },
+                values = {
+                    {
+                        item.timestamp_ns,
+                        cjson.encode(item.event)
+                    }
+                }
+            }
+        }
+    })
+end
+
+local function send_loki_item(item, on_complete)
+    local ok, payload = pcall(build_loki_payload, item)
+
+    if not ok then
+        log("Loki: could not encode event")
+        on_complete(false)
+        return
+    end
+
+    local url = tostring(CONFIG.loki_url or ""):gsub("/+$", "")
+        .. "/loki/api/v1/push"
+
+    local stdin_pipe = uv.new_pipe(false)
+    local process
+
+    process = uv.spawn("/usr/bin/curl", {
+        args = {
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--connect-timeout", "1",
+            "--max-time", "3",
+            "--output", "/dev/null",
+            "--header", "Content-Type: application/json",
+            "--data-binary", "@-",
+            url
+        },
+        stdio = { stdin_pipe, nil, nil }
+    }, function(exit_code, term_signal)
+        process:close()
+        on_complete(exit_code == 0)
+    end)
+
+    if not process then
+        stdin_pipe:close()
+        log("Loki: could not start curl")
+        on_complete(false)
+        return
+    end
+
+    stdin_pipe:write(payload)
+
+    stdin_pipe:shutdown(function()
+        stdin_pipe:close()
+    end)
 end
 
 local function csv_escape(value)
@@ -200,7 +296,6 @@ local function request_authorization(badge_id, door, reader)
         reader = reader
     })
 
-
     local client = socket.tcp()
 
     if not client then
@@ -208,16 +303,13 @@ local function request_authorization(badge_id, door, reader)
         return false
     end
 
-
     client:settimeout(5)
-
 
     local success, error_message =
         client:connect(
             CONFIG.master_address,
             CONFIG.master_port
         )
-
 
     if not success then
         log(
@@ -229,7 +321,6 @@ local function request_authorization(badge_id, door, reader)
 
         return false
     end
-
 
     local request =
         "POST /api/v1/access/check HTTP/1.1\r\n" ..
@@ -249,10 +340,8 @@ local function request_authorization(badge_id, door, reader)
         "\r\n" ..
         body
 
-
     local sent, send_error =
         client:send(request)
-
 
     if not sent then
         log(
@@ -264,7 +353,6 @@ local function request_authorization(badge_id, door, reader)
 
         return false
     end
-
 
     local response, receive_error =
         client:receive("*a")
@@ -485,7 +573,6 @@ local function learn_badge(database, badge_id)
     return true
 end
 
-
 local function is_authorized(database, badge_id, door)
     local badge = database[badge_id]
 
@@ -681,19 +768,16 @@ local function handle_authorization_client(client)
         else
             response_body = cjson.encode(MASTER_EVENTS)
         end
-
     elseif method == "GET"
         and path == "/api/v1/log/download" then
+        status = "200 OK"
 
-            status = "200 OK"
+        response_body = get_master_log_csv()
 
-            response_body = get_master_log_csv()
+        response_content_type = "text/csv"
 
-            response_content_type = "text/csv"
-
-            response_disposition =
-            'Content-Disposition: attachment; filename="master_address_log.csv"\r\n'
-
+        response_disposition =
+        'Content-Disposition: attachment; filename="master_address_log.csv"\r\n'
     elseif method == "POST"
         and path == "/api/v1/badges/update" then
         if not request_data then
@@ -1076,6 +1160,34 @@ local function main()
             process(buf)
         end
     end)
+
+    -- --------------------------------------------------------------
+    -- LOKI EVENT SENDER
+    -- --------------------------------------------------------------
+
+    if CONFIG.role == "master" and CONFIG.loki_enabled then
+        local loki_busy = false
+        local loki_timer = uv.new_timer()
+
+        loki_timer:start(1000, 1000, function()
+            -- Do not start another request while one is in progress.
+            if loki_busy or #LOKI_QUEUE == 0 then
+                return
+            end
+
+            -- Remove the next event from the queue.
+            local item = table.remove(LOKI_QUEUE, 1)
+            loki_busy = true
+
+            send_loki_item(item, function(success)
+                loki_busy = false
+
+                if not success then
+                    log("Loki: event delivery failed")
+                end
+            end)
+        end)
+    end
 
     uv.run()
 

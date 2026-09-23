@@ -217,19 +217,6 @@
                         },
                         "default_value": true
                       }
-                    },
-                    {
-                      "c_type": "param",
-                      "c_data": {
-                        "label": "Loki enabled",
-                        "key": "loki_enabled",
-                        "var_type": "boolean",
-                        "type": "boolean",
-                        "type_properties": {
-                          "widget": "toggle"
-                        },
-                        "default_value": true
-                      }
                     }
                   ]
                 },
@@ -251,6 +238,21 @@
                         "default_value": false
                       }
                     },
+
+                    {
+                      "c_type": "param",
+                      "c_data": {
+                        "label": "Loki enabled",
+                        "key": "loki_enabled",
+                        "var_type": "boolean",
+                        "type": "boolean",
+                        "type_properties": {
+                          "widget": "toggle"
+                        },
+                        "default_value": true
+                      }
+                    },
+
                     {
                       "c_type": "param",
                       "c_data": {
@@ -262,8 +264,8 @@
                           "widget": "input",
                           "regexp": "^https?://.+$"
                         },
-                        "default_value": "http://192.168.1.200:3100",
-                        "placeholder": "http://192.168.1.200:3100",
+                        "default_value": "http://192.168.20.68:3100",
+                        "placeholder": "http://192.168.20.68:3100",
                         "required": true
                       }
                     }
