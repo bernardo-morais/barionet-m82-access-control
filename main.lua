@@ -21,6 +21,7 @@ local DEFAULT_CONFIG = {
     unlock_time_ms = 3000,
     door_contact_enabled = true,
     door_contact_active_state = "open",
+    door_contact_input = 1,
     alarm_relay_enabled = true,
     loki_enabled = true,
     learning_mode = false,
@@ -110,8 +111,20 @@ local function record_master_event(event)
         table.remove(MASTER_EVENTS, 1)
     end
 
-    -- Queue the event for Loki when logging is enabled.
-    if CONFIG.loki_enabled then
+    -- Door events are always kept in the master RAM log.
+    -- Forward them to Loki only when the option is enabled.
+    local is_door_event =
+        event.event_type == "door_open"
+        or event.event_type == "door_closed"
+
+    local send_to_loki =
+        CONFIG.loki_enabled
+        and (
+            not is_door_event
+            or CONFIG.log_door_events_to_loki
+        )
+
+    if send_to_loki then
         if #LOKI_QUEUE >= MAX_LOKI_QUEUE then
             table.remove(LOKI_QUEUE, 1)
         end
@@ -413,6 +426,74 @@ local function request_authorization(badge_id, door, reader)
 
     return false
 end
+
+local function send_door_event_to_master(state)
+    local body = cjson.encode({
+        door = CONFIG.door_number,
+        state = state,
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    })
+
+    local protocol =
+        CONFIG.use_https
+        and "https://"
+        or "http://"
+
+    local url =
+        protocol
+        .. CONFIG.master_address
+        .. ":"
+        .. tostring(CONFIG.master_port)
+        .. "/api/v1/door/event"
+
+    local stdin_pipe = uv.new_pipe(false)
+    local process
+
+    process = uv.spawn("/usr/bin/curl", {
+        args = {
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--connect-timeout", "1",
+            "--max-time", "3",
+            "--output", "/dev/null",
+            "--header", "Content-Type: application/json",
+            "--header", "X-API-Key: " .. CONFIG.api_key,
+            "--data-binary", "@-",
+            url
+        },
+        stdio = { stdin_pipe, nil, nil }
+    }, function(exit_code, term_signal)
+        process:close()
+
+        if exit_code == 0 then
+            log(
+                "Door event sent to master: "
+                .. state
+                .. " | door: "
+                .. tostring(CONFIG.door_number)
+            )
+        else
+            log(
+                "Door event delivery to master failed: "
+                .. state
+            )
+        end
+    end)
+
+    if not process then
+        stdin_pipe:close()
+        log("Could not start door event request")
+        return
+    end
+
+    stdin_pipe:write(body)
+
+    stdin_pipe:shutdown(function()
+        stdin_pipe:close()
+    end)
+end
+
 -- ------------------------------------------------------------------
 -- ACCESS DATABASE
 -- ------------------------------------------------------------------
@@ -881,6 +962,64 @@ local function handle_authorization_client(client)
             end
         end
     elseif method == "POST"
+        and path == "/api/v1/door/event" then
+        if api_key ~= CONFIG.api_key then
+            status = "401 Unauthorized"
+
+            response_body = cjson.encode({
+                error = "invalid api key"
+            })
+        elseif not request_data then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "invalid json"
+            })
+        else
+            local event_door = tonumber(request_data.door)
+            local state = tostring(request_data.state or "")
+
+            if not event_door or event_door < 1 then
+                status = "400 Bad Request"
+
+                response_body = cjson.encode({
+                    error = "invalid door"
+                })
+            elseif state ~= "open"
+                and state ~= "closed" then
+                status = "400 Bad Request"
+
+                response_body = cjson.encode({
+                    error = "invalid state"
+                })
+            else
+                local event_type =
+                    state == "open"
+                    and "door_open"
+                    or "door_closed"
+
+                log(
+                    "Remote door event: "
+                    .. event_type
+                    .. " - door "
+                    .. tostring(event_door)
+                )
+
+                record_master_event({
+                    event_type = event_type,
+                    door = event_door,
+                    result = state,
+                    source_device = "door" .. tostring(event_door)
+                })
+
+                status = "200 OK"
+
+                response_body = cjson.encode({
+                    result = "received"
+                })
+            end
+        end
+    elseif method == "POST"
         and path == "/api/v1/access/check" then
         if api_key ~= CONFIG.api_key then
             status = "401 Unauthorized"
@@ -1088,6 +1227,34 @@ local function process(buf)
 end
 
 -- ------------------------------------------------------------------
+-- DOOR CONTACT
+-- ------------------------------------------------------------------
+
+local DOOR_CONTACT_VALUE =
+    "/dev/gpio/in"
+    .. tostring(CONFIG.door_contact_input)
+    .. "/value"
+
+local function read_door_contact()
+    local file, err = io.open(DOOR_CONTACT_VALUE, "r")
+
+    if not file then
+        return nil, err
+    end
+
+    local contents = file:read("*a")
+    file:close()
+
+    local value = contents and contents:match("^%s*([01])%s*$")
+
+    if not value then
+        return nil, "Invalid door contact value"
+    end
+
+    return value
+end
+
+-- ------------------------------------------------------------------
 -- MAIN LOOP
 -- ------------------------------------------------------------------
 
@@ -1170,6 +1337,101 @@ local function main()
             process(buf)
         end
     end)
+
+    -- --------------------------------------------------------------
+    -- DOOR CONTACT MONITORING
+    -- --------------------------------------------------------------
+
+    if CONFIG.door_contact_enabled then
+        local door_contact_timer = uv.new_timer()
+
+        local last_state = nil
+        local candidate_state = nil
+        local consecutive_reads = 0
+        local read_error_reported = false
+
+        door_contact_timer:start(0, 100, function()
+            local value, err = read_door_contact()
+
+            if not value then
+                if not read_error_reported then
+                    log("Door contact read error: " .. tostring(err))
+                    read_error_reported = true
+                end
+
+                return
+            end
+
+            read_error_reported = false
+
+            local open_value =
+                CONFIG.door_contact_active_state == "closed"
+                and "0"
+                or "1"
+
+            local current_state =
+                value == open_value and "open" or "closed"
+
+            -- First reading: establish the initial state.
+            if last_state == nil then
+                last_state = current_state
+                candidate_state = current_state
+
+                log("Door contact initial state: " .. current_state)
+                return
+            end
+
+            -- No change compared with the confirmed state.
+            if current_state == last_state then
+                candidate_state = current_state
+                consecutive_reads = 0
+                return
+            end
+
+            -- Require two consecutive readings of the new state.
+            if current_state == candidate_state then
+                consecutive_reads = consecutive_reads + 1
+            else
+                candidate_state = current_state
+                consecutive_reads = 1
+            end
+
+            if consecutive_reads < 2 then
+                return
+            end
+
+            local previous_state = last_state
+            last_state = current_state
+            consecutive_reads = 0
+
+            local event_type =
+                current_state == "open"
+                and "door_open"
+                or "door_closed"
+
+            log(
+                "Door contact: "
+                .. previous_state
+                .. " -> "
+                .. current_state
+                .. " | event: "
+                .. event_type
+                .. " | door: "
+                .. tostring(CONFIG.door_number)
+            )
+
+            if CONFIG.role == "master" then
+                record_master_event({
+                    event_type = event_type,
+                    door = CONFIG.door_number,
+                    result = current_state,
+                    source_device = "door" .. tostring(CONFIG.door_number)
+                })
+            elseif CONFIG.role == "slave" then
+                send_door_event_to_master(current_state)
+            end
+        end)
+    end
 
     -- --------------------------------------------------------------
     -- LOKI EVENT SENDER
