@@ -4,7 +4,6 @@ local uv = require("luv")
 local cjson = require("cjson")
 local socket = require("socket")
 
-local DEVICE = "/dev/wiegand0"
 local CONFIG_FILE = "config.json"
 local DATABASE_FILE = "/mnt/data/access_control/access.csv"
 
@@ -68,6 +67,7 @@ end
 
 local CONFIG = load_config()
 local RELAY1_VALUE = "/sys/kernel/bm82/relays/1/value"
+local RELAY2_VALUE = "/sys/kernel/bm82/relays/2/value"
 local RELAY_TIMER = uv.new_timer()
 
 
@@ -309,6 +309,42 @@ local function open_access()
     if not success then
         log("Relay control error: " .. tostring(error_message))
     end
+end
+
+-- ------------------------------------------------------------------
+-- ALARM RELAY
+-- ------------------------------------------------------------------
+
+local function set_alarm_relay(active, simulation)
+    if active and not CONFIG.alarm_relay_enabled then
+        log("Alarm relay is disabled")
+        return false
+    end
+
+    -- Test the alarm logic without changing the physical relay.
+    if simulation then
+        if active then
+            log("Alarm relay simulation: would activate relay 2")
+        else
+            log("Alarm relay simulation: would deactivate relay 2")
+        end
+
+        return true
+    end
+
+    local relay, err = io.open(RELAY2_VALUE, "w")
+
+    if not relay then
+        log("Alarm relay error: " .. tostring(err))
+        return false
+    end
+
+    relay:write(active and "1" or "0")
+    relay:close()
+
+    log(active and "Alarm relay activated" or "Alarm relay deactivated")
+
+    return true
 end
 
 
@@ -1136,7 +1172,7 @@ end
 -- FRAME PROCESSING
 -- ------------------------------------------------------------------
 
-local function process(buf)
+local function process(buf, reader)
     if #buf < 2 then
         log("invalid frame")
         return
@@ -1167,11 +1203,10 @@ local function process(buf)
 
     local badge_id = string.format("%010d", card_number)
 
-    log("Badge ID: " .. badge_id)
+    log("Reader " .. reader .. " - Badge ID: " .. badge_id)
 
     if CONFIG.role == "slave" then
         local door = CONFIG.door_number
-        local reader = 1
 
         local authorized = request_authorization(badge_id, door, reader)
 
@@ -1183,7 +1218,6 @@ local function process(buf)
         end
     elseif CONFIG.role == "master" then
         local door = CONFIG.door_number
-        local reader = 1
 
         if not database then
             log("Access: DENY - database unavailable")
@@ -1254,14 +1288,83 @@ local function read_door_contact()
     return value
 end
 
+local function start_wiegand_reader(device_path, reader_number)
+    local fd, open_error = uv.fs_open(device_path, "r", 0)
+
+    if not fd then
+        log(
+            "Could not open "
+            .. device_path
+            .. ": "
+            .. tostring(open_error)
+        )
+        return nil
+    end
+
+    local poller = assert(uv.new_poll(fd))
+
+    poller:start("r", function(err, events)
+        if err then
+            log(
+                "Reader "
+                .. reader_number
+                .. " poll error: "
+                .. tostring(err)
+            )
+            return
+        end
+
+        if events and events:find("r", 1, true) then
+            local data, read_error = uv.fs_read(fd, 9, -1)
+
+            if not data then
+                if read_error
+                    and not tostring(read_error):find("EAGAIN", 1, true) then
+                    log(
+                        "Reader "
+                        .. reader_number
+                        .. " read error: "
+                        .. tostring(read_error)
+                    )
+                end
+                return
+            end
+
+            if #data == 0 then
+                return
+            end
+
+            local buf = {}
+
+            for i = 1, #data do
+                buf[i] = string.byte(data, i)
+            end
+
+            process(buf, reader_number)
+        end
+    end)
+
+    log(
+        "Monitoring "
+        .. device_path
+        .. " (Reader "
+        .. reader_number
+        .. ")"
+    )
+
+    return {
+        fd = fd,
+        poller = poller
+    }
+end
+
 -- ------------------------------------------------------------------
 -- MAIN LOOP
 -- ------------------------------------------------------------------
 
 local function main()
-    local fd = assert(uv.fs_open(DEVICE, "r", 0))
+    local wiegand_readers = {}
 
-    log("Monitoring " .. DEVICE)
     log("Configured role: " .. tostring(CONFIG.role) .. ", door: " .. tostring(CONFIG.door_number))
 
     local authorization_server = nil
@@ -1306,37 +1409,21 @@ local function main()
         )
     end
 
-    local poller = assert(uv.new_poll(fd))
+    if CONFIG.reader1_enabled then
+        local reader1 = start_wiegand_reader("/dev/wiegand0", 1)
 
-    poller:start("r", function(err, events)
-        if err then
-            log("poll error: " .. tostring(err))
-            return
+        if reader1 then
+            wiegand_readers[#wiegand_readers + 1] = reader1
         end
+    end
 
-        if events and events:find("r", 1, true) then
-            local data, read_error = uv.fs_read(fd, 9, -1)
+    if CONFIG.reader2_enabled then
+        local reader2 = start_wiegand_reader("/dev/wiegand1", 2)
 
-            if not data then
-                if read_error and not tostring(read_error):find("EAGAIN", 1, true) then
-                    log("Wiegand read error: " .. tostring(read_error))
-                end
-                return
-            end
-
-            if #data == 0 then
-                return
-            end
-
-            local buf = {}
-
-            for i = 1, #data do
-                buf[i] = string.byte(data, i)
-            end
-
-            process(buf)
+        if reader2 then
+            wiegand_readers[#wiegand_readers + 1] = reader2
         end
-    end)
+    end
 
     -- --------------------------------------------------------------
     -- DOOR CONTACT MONITORING
@@ -1463,9 +1550,12 @@ local function main()
 
     uv.run()
 
-    poller:stop()
-    poller:close()
-    uv.fs_close(fd)
+    for _, reader in ipairs(wiegand_readers) do
+        reader.poller:stop()
+        reader.poller:close()
+        uv.fs_close(reader.fd)
+    end
+
 end
 
 main()
