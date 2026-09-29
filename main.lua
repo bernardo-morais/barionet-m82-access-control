@@ -18,6 +18,7 @@ local DEFAULT_CONFIG = {
     reader2_enabled = true,
     door_mode = "secured_both_sides",
     unlock_time_ms = 3000,
+    door_open_timeout_ms = 30000,
     door_contact_enabled = true,
     door_contact_active_state = "open",
     door_contact_input = 1,
@@ -69,6 +70,24 @@ local CONFIG = load_config()
 local RELAY1_VALUE = "/sys/kernel/bm82/relays/1/value"
 local RELAY2_VALUE = "/sys/kernel/bm82/relays/2/value"
 local RELAY_TIMER = uv.new_timer()
+local DOOR_RELAY_ACTIVE = false
+
+local DOOR_STATE = "UNKNOWN"
+local CURRENT_DOOR_CONTACT_STATE = "unknown"
+local DOOR_OPEN_TIMER = uv.new_timer()
+local ALARM_ACTIVE = false
+
+local PENDING_AUTH = {
+    reader1 = false,
+    reader2 = false,
+    rex = false
+}
+
+local AUTH_TIMERS = {
+    reader1 = uv.new_timer(),
+    reader2 = uv.new_timer(),
+    rex = uv.new_timer()
+}
 
 
 local function log(message)
@@ -270,6 +289,87 @@ end
 -- ACCESS CONTROL LOGIC
 -- ------------------------------------------------------------------
 
+local function has_pending_authorization()
+    return
+        PENDING_AUTH.reader1
+        or PENDING_AUTH.reader2
+        or PENDING_AUTH.rex
+end
+
+local function clear_pending_authorizations()
+    PENDING_AUTH.reader1 = false
+    PENDING_AUTH.reader2 = false
+    PENDING_AUTH.rex = false
+
+    AUTH_TIMERS.reader1:stop()
+    AUTH_TIMERS.reader2:stop()
+    AUTH_TIMERS.rex:stop()
+end
+
+local function start_authorization_window(source)
+    local timer = AUTH_TIMERS[source]
+
+    if timer == nil then
+        log("Invalid authorization source: " .. tostring(source))
+        return
+    end
+
+    PENDING_AUTH[source] = true
+    DOOR_STATE = "AUTHORIZED"
+
+    log("Door state: AUTHORIZED - source: " .. tostring(source))
+
+    timer:stop()
+
+    timer:start(CONFIG.unlock_time_ms, 0, function()
+        PENDING_AUTH[source] = false
+
+        -- Só termina o estado AUTHORIZED se já não existir
+        -- nenhuma outra autorização válida.
+        if not has_pending_authorization()
+            and DOOR_STATE == "AUTHORIZED" then
+            if CURRENT_DOOR_CONTACT_STATE == "closed" then
+                DOOR_STATE = "CLOSED_SECURE"
+                log("Door state: CLOSED_SECURE - authorization expired")
+            else
+                DOOR_STATE = "OPEN_UNAUTHORIZED"
+                log(
+                    "Door state: OPEN_UNAUTHORIZED"
+                    .. " - authorization expired while door open"
+                )
+            end
+        end
+    end)
+end
+
+local function deactivate_door_relay()
+    if not DOOR_RELAY_ACTIVE then
+        return true
+    end
+
+    local success, error_message = pcall(function()
+        local relay = io.open(RELAY1_VALUE, "w")
+
+        if not relay then
+            error("Could not open relay file for writing")
+        end
+
+        relay:write("0")
+        relay:close()
+
+        DOOR_RELAY_ACTIVE = false
+
+        log("Relay deactivated")
+    end)
+
+    if not success then
+        log("Relay control error: " .. tostring(error_message))
+        return false
+    end
+
+    return true
+end
+
 local function open_access()
     local success, error_message = pcall(function()
         local relay = io.open(RELAY1_VALUE, "w")
@@ -281,28 +381,15 @@ local function open_access()
         relay:write("1")
         relay:close()
 
+        DOOR_RELAY_ACTIVE = true
+
         log("Relay activated")
 
         -- Restart the timer whenever access is granted.
         RELAY_TIMER:stop()
 
         RELAY_TIMER:start(CONFIG.unlock_time_ms, 0, function()
-            local timer_success, timer_error = pcall(function()
-                local relay_off = io.open(RELAY1_VALUE, "w")
-
-                if not relay_off then
-                    error("Could not open relay file for writing")
-                end
-
-                relay_off:write("0")
-                relay_off:close()
-
-                log("Relay deactivated")
-            end)
-
-            if not timer_success then
-                log("Relay control error: " .. tostring(timer_error))
-            end
+            deactivate_door_relay()
         end)
     end)
 
@@ -345,6 +432,36 @@ local function set_alarm_relay(active, simulation)
     log(active and "Alarm relay activated" or "Alarm relay deactivated")
 
     return true
+end
+
+local function start_door_open_timer()
+    DOOR_OPEN_TIMER:stop()
+
+    DOOR_OPEN_TIMER:start(CONFIG.door_open_timeout_ms, 0, function()
+        if CURRENT_DOOR_CONTACT_STATE ~= "open" then
+            return
+        end
+
+        DOOR_STATE = "HELD_OPEN"
+
+        log("Door state: HELD_OPEN")
+        log("Door held open")
+
+        if CONFIG.role == "master" then
+            record_master_event({
+                event_type = "door_held_open",
+                door = CONFIG.door_number,
+                result = "held_open",
+                source_device = "door" .. tostring(CONFIG.door_number)
+            })
+        end
+
+        if not ALARM_ACTIVE then
+            if set_alarm_relay(true, false) then
+                ALARM_ACTIVE = true
+            end
+        end
+    end)
 end
 
 
@@ -1172,7 +1289,29 @@ end
 -- FRAME PROCESSING
 -- ------------------------------------------------------------------
 
+local function reader_allowed_for_door_mode(reader)
+    if CONFIG.door_mode == "single_sided" then
+        return reader == 1
+    end
+
+    if CONFIG.door_mode == "secured_both_sides" then
+        return reader == 1 or reader == 2
+    end
+
+    return false
+end
+
 local function process(buf, reader)
+    if not reader_allowed_for_door_mode(reader) then
+        log(
+            "Reader "
+            .. tostring(reader)
+            .. " ignored for door mode "
+            .. tostring(CONFIG.door_mode)
+        )
+        return
+    end
+
     if #buf < 2 then
         log("invalid frame")
         return
@@ -1212,6 +1351,7 @@ local function process(buf, reader)
 
         if authorized then
             log("Access: ALLOW")
+            start_authorization_window("reader" .. tostring(reader))
             open_access()
         else
             log("Access: DENY")
@@ -1241,6 +1381,7 @@ local function process(buf, reader)
                 source_device = "door" .. tostring(door)
             })
 
+            start_authorization_window("reader" .. tostring(reader))
             open_access()
         else
             log("Access: DENY")
@@ -1463,8 +1604,21 @@ local function main()
             if last_state == nil then
                 last_state = current_state
                 candidate_state = current_state
+                CURRENT_DOOR_CONTACT_STATE = current_state
 
-                log("Door contact initial state: " .. current_state)
+                if current_state == "closed" then
+                    DOOR_STATE = "CLOSED_SECURE"
+                else
+                    DOOR_STATE = "OPEN_UNAUTHORIZED"
+                end
+
+                log(
+                    "Door contact initial state: "
+                    .. current_state
+                    .. " | door state: "
+                    .. DOOR_STATE
+                )
+
                 return
             end
 
@@ -1490,6 +1644,56 @@ local function main()
             local previous_state = last_state
             last_state = current_state
             consecutive_reads = 0
+
+            CURRENT_DOOR_CONTACT_STATE = current_state
+
+            if current_state == "open" then
+                if has_pending_authorization() then
+                    clear_pending_authorizations()
+
+                    DOOR_STATE = "OPEN_AUTHORIZED"
+
+                    log("Door state: OPEN_AUTHORIZED")
+                else
+                    DOOR_STATE = "OPEN_UNAUTHORIZED"
+
+                    log("Door state: OPEN_UNAUTHORIZED")
+                    log("Door forced open")
+
+                    if CONFIG.role == "master" then
+                        record_master_event({
+                            event_type = "door_forced_open",
+                            door = CONFIG.door_number,
+                            result = "forced_open",
+                            source_device = "door" .. tostring(CONFIG.door_number)
+                        })
+                    end
+
+                    if set_alarm_relay(true, false) then
+                        ALARM_ACTIVE = true
+                    end
+                end
+
+                start_door_open_timer()
+            else
+                DOOR_OPEN_TIMER:stop()
+
+                RELAY_TIMER:stop()
+                deactivate_door_relay()
+
+                if ALARM_ACTIVE then
+                    if set_alarm_relay(false, false) then
+                        ALARM_ACTIVE = false
+                        log("Alarm reset: door closed")
+                    end
+                end
+
+                clear_pending_authorizations()
+
+                DOOR_STATE = "CLOSED_SECURE"
+
+                log("Door state: CLOSED_SECURE")
+            end
 
             local event_type =
                 current_state == "open"
@@ -1555,7 +1759,6 @@ local function main()
         reader.poller:close()
         uv.fs_close(reader.fd)
     end
-
 end
 
 main()

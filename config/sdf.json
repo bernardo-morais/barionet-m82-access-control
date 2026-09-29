@@ -225,6 +225,24 @@
           {
             "c_type": "param",
             "c_data": {
+              "label": "Door open timeout (ms)",
+              "key": "door_open_timeout_ms",
+              "var_type": "number",
+              "type": "number",
+              "type_properties": {
+                "widget": "input",
+                "min": 1000,
+                "max": 300000,
+                "step": 1000
+              },
+              "default_value": 30000,
+              "required": true,
+              "tooltip": "Maximum time the door may remain open before being considered held open."
+            }
+          },
+          {
+            "c_type": "param",
+            "c_data": {
               "label": "Door number",
               "key": "door_number",
               "var_type": "number",
