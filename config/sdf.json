@@ -201,7 +201,74 @@
                 ]
               },
               "default_value": "secured_both_sides",
-              "required": true
+              "required": true,
+              "preserveUnselected": false,
+              "conditional": [
+                {
+                  "when_value_is": [
+                    "single_sided"
+                  ],
+                  "config": [
+                    {
+                      "c_type": "param",
+                      "c_data": {
+                        "label": "Request-to-exit enabled",
+                        "key": "request_to_exit_enabled",
+                        "var_type": "boolean",
+                        "type": "boolean",
+                        "type_properties": {
+                          "widget": "toggle"
+                        },
+                        "default_value": false,
+                        "tooltip": "Enable the request-to-exit button."
+                      }
+                    },
+                    {
+                      "c_type": "param",
+                      "c_data": {
+                        "label": "Request-to-exit input",
+                        "key": "request_to_exit_input",
+                        "var_type": "number",
+                        "type": "number",
+                        "type_properties": {
+                          "widget": "input",
+                          "min": 1,
+                          "max": 4,
+                          "step": 1
+                        },
+                        "default_value": 2,
+                        "required": true,
+                        "tooltip": "Physical M82 input used for the request-to-exit button."
+                      }
+                    },
+                    {
+                      "c_type": "param",
+                      "c_data": {
+                        "label": "Request-to-exit active state",
+                        "key": "request_to_exit_active_state",
+                        "var_type": "string",
+                        "type": "selection",
+                        "type_properties": {
+                          "widget": "select",
+                          "options": [
+                            {
+                              "value": "high",
+                              "label": "High"
+                            },
+                            {
+                              "value": "low",
+                              "label": "Low"
+                            }
+                          ]
+                        },
+                        "default_value": "high",
+                        "required": true,
+                        "tooltip": "Electrical input level that represents the button being pressed."
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           },
           {

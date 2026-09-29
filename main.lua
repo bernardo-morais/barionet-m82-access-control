@@ -22,6 +22,9 @@ local DEFAULT_CONFIG = {
     door_contact_enabled = true,
     door_contact_active_state = "open",
     door_contact_input = 1,
+    request_to_exit_enabled = false,
+    request_to_exit_input = 2,
+    request_to_exit_active_state = "high",
     alarm_relay_enabled = true,
     loki_enabled = true,
     learning_mode = false,
@@ -1429,6 +1432,36 @@ local function read_door_contact()
     return value
 end
 
+-- ------------------------------------------------------------------
+-- REQUEST TO EXIT
+-- ------------------------------------------------------------------
+
+local REQUEST_TO_EXIT_VALUE =
+    "/dev/gpio/in"
+    .. tostring(CONFIG.request_to_exit_input)
+    .. "/value"
+
+local function read_request_to_exit()
+    local file, err = io.open(REQUEST_TO_EXIT_VALUE, "r")
+
+    if not file then
+        return nil, err
+    end
+
+    local contents = file:read("*a")
+    file:close()
+
+    local value =
+        contents
+        and contents:match("^%s*([01])%s*$")
+
+    if not value then
+        return nil, "Invalid request-to-exit value"
+    end
+
+    return value
+end
+
 local function start_wiegand_reader(device_path, reader_number)
     local fd, open_error = uv.fs_open(device_path, "r", 0)
 
@@ -1608,6 +1641,9 @@ local function main()
 
                 if current_state == "closed" then
                     DOOR_STATE = "CLOSED_SECURE"
+                elseif CONFIG.door_mode == "single_sided"
+                    and not CONFIG.request_to_exit_enabled then
+                    DOOR_STATE = "OPEN_UNCLASSIFIED"
                 else
                     DOOR_STATE = "OPEN_UNAUTHORIZED"
                 end
@@ -1654,6 +1690,11 @@ local function main()
                     DOOR_STATE = "OPEN_AUTHORIZED"
 
                     log("Door state: OPEN_AUTHORIZED")
+                elseif CONFIG.door_mode == "single_sided"
+                    and not CONFIG.request_to_exit_enabled then
+                    DOOR_STATE = "OPEN_UNCLASSIFIED"
+
+                    log("Door state: OPEN_UNCLASSIFIED")
                 else
                     DOOR_STATE = "OPEN_UNAUTHORIZED"
 
@@ -1720,6 +1761,91 @@ local function main()
                 })
             elseif CONFIG.role == "slave" then
                 send_door_event_to_master(current_state)
+            end
+        end)
+    end
+
+    -- --------------------------------------------------------------
+    -- REQUEST TO EXIT MONITORING
+    -- --------------------------------------------------------------
+
+    if CONFIG.door_mode == "single_sided"
+        and CONFIG.request_to_exit_enabled then
+        local request_to_exit_timer = uv.new_timer()
+
+        local last_state = nil
+        local candidate_state = nil
+        local consecutive_reads = 0
+        local read_error_reported = false
+
+        request_to_exit_timer:start(0, 100, function()
+            local value, err = read_request_to_exit()
+
+            if not value then
+                if not read_error_reported then
+                    log(
+                        "Request-to-exit read error: "
+                        .. tostring(err)
+                    )
+                    read_error_reported = true
+                end
+
+                return
+            end
+
+            read_error_reported = false
+
+            local active_value =
+                CONFIG.request_to_exit_active_state == "low"
+                and "0"
+                or "1"
+
+            local current_state =
+                value == active_value
+                and "pressed"
+                or "released"
+
+            -- First reading only establishes the initial state.
+            if last_state == nil then
+                last_state = current_state
+                candidate_state = current_state
+
+                log(
+                    "Request-to-exit initial state: "
+                    .. current_state
+                )
+
+                return
+            end
+
+            -- No change compared with the confirmed state.
+            if current_state == last_state then
+                candidate_state = current_state
+                consecutive_reads = 0
+                return
+            end
+
+            -- Require two consecutive readings of the new state.
+            if current_state == candidate_state then
+                consecutive_reads = consecutive_reads + 1
+            else
+                candidate_state = current_state
+                consecutive_reads = 1
+            end
+
+            if consecutive_reads < 2 then
+                return
+            end
+
+            last_state = current_state
+            consecutive_reads = 0
+
+            if current_state == "pressed" then
+                log("Request-to-exit pressed")
+
+                start_authorization_window("rex")
+            else
+                log("Request-to-exit released")
             end
         end)
     end
