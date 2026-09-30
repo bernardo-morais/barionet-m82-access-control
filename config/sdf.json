@@ -31,7 +31,7 @@
               "default_value": "slave",
               "required": true,
               "tooltip": "Select whether this Barionet works as slave or master.",
-              "preserveUnselected": false,
+              "preserveUnselected": true,
               "conditional": [
                 {
                   "when_value_is": [
@@ -115,6 +115,19 @@
                         "default_value": "http://192.168.1.200:3100",
                         "placeholder": "http://192.168.1.200:3100",
                         "required": true
+                      }
+                    },
+                    {
+                      "c_type": "param",
+                      "c_data": {
+                        "label": "Log door events to Loki",
+                        "key": "log_door_events_to_loki",
+                        "var_type": "boolean",
+                        "type": "boolean",
+                        "type_properties": {
+                          "widget": "toggle"
+                        },
+                        "default_value": true
                       }
                     }
                   ]
@@ -202,7 +215,7 @@
               },
               "default_value": "secured_both_sides",
               "required": true,
-              "preserveUnselected": false,
+              "preserveUnselected": true,
               "conditional": [
                 {
                   "when_value_is": [
@@ -385,19 +398,6 @@
             "c_data": {
               "label": "Alarm relay enabled",
               "key": "alarm_relay_enabled",
-              "var_type": "boolean",
-              "type": "boolean",
-              "type_properties": {
-                "widget": "toggle"
-              },
-              "default_value": true
-            }
-          },
-          {
-            "c_type": "param",
-            "c_data": {
-              "label": "Log door events to Loki",
-              "key": "log_door_events_to_loki",
               "var_type": "boolean",
               "type": "boolean",
               "type_properties": {

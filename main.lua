@@ -138,6 +138,8 @@ local function record_master_event(event)
     local is_door_event =
         event.event_type == "door_open"
         or event.event_type == "door_closed"
+        or event.event_type == "door_forced_open"
+        or event.event_type == "door_held_open"
 
     local send_to_loki =
         CONFIG.loki_enabled
@@ -247,7 +249,7 @@ end
 
 local function get_master_log_csv()
     local lines = {
-        "timestamp,event_type,door,reader,badge_id,name,result,source_device"
+        "timestamp,event_type,door,reader,authorization_source,badge_id,name,result,source_device"
     }
 
     for _, event in ipairs(MASTER_EVENTS) do
@@ -256,6 +258,7 @@ local function get_master_log_csv()
             csv_escape(event.event_type),
             csv_escape(event.door),
             csv_escape(event.reader),
+            csv_escape(event.authorization_source),
             csv_escape(event.badge_id),
             csv_escape(event.name),
             csv_escape(event.result),
@@ -297,6 +300,40 @@ local function has_pending_authorization()
         PENDING_AUTH.reader1
         or PENDING_AUTH.reader2
         or PENDING_AUTH.rex
+end
+
+local function get_pending_authorization_info()
+    local sources = {}
+    local reader = nil
+    local reader_count = 0
+
+    if PENDING_AUTH.reader1 then
+        sources[#sources + 1] = "reader1"
+        reader = 1
+        reader_count = reader_count + 1
+    end
+
+    if PENDING_AUTH.reader2 then
+        sources[#sources + 1] = "reader2"
+        reader = 2
+        reader_count = reader_count + 1
+    end
+
+    if PENDING_AUTH.rex then
+        sources[#sources + 1] = "rex"
+    end
+
+    if #sources == 0 then
+        return nil, nil
+    end
+
+    -- If both readers authorized the opening, there is no single
+    -- reader number that can truthfully represent the event.
+    if reader_count ~= 1 then
+        reader = nil
+    end
+
+    return table.concat(sources, "+"), reader
 end
 
 local function clear_pending_authorizations()
@@ -437,6 +474,8 @@ local function set_alarm_relay(active, simulation)
     return true
 end
 
+local send_door_event_to_master
+
 local function start_door_open_timer()
     DOOR_OPEN_TIMER:stop()
 
@@ -457,6 +496,11 @@ local function start_door_open_timer()
                 result = "held_open",
                 source_device = "door" .. tostring(CONFIG.door_number)
             })
+        elseif CONFIG.role == "slave" then
+            send_door_event_to_master(
+                "door_held_open",
+                "held_open"
+            )
         end
 
         if not ALARM_ACTIVE then
@@ -583,12 +627,53 @@ local function request_authorization(badge_id, door, reader)
     return false
 end
 
-local function send_door_event_to_master(state)
-    local body = cjson.encode({
+send_door_event_to_master = function(event_type, result, authorization_source, authorization_reader)
+    local state = nil
+
+    -- Backward compatibility with the existing calls that still use
+    -- "open" and "closed".
+    if event_type == "open" then
+        state = "open"
+        event_type = "door_open"
+        result = result or "open"
+    elseif event_type == "closed" then
+        state = "closed"
+        event_type = "door_closed"
+        result = result or "closed"
+    elseif event_type == "door_open" then
+        state = "open"
+        result = result or "open"
+    elseif event_type == "door_closed" then
+        state = "closed"
+        result = result or "closed"
+    elseif event_type == "door_forced_open" then
+        result = result or "forced_open"
+    elseif event_type == "door_held_open" then
+        result = result or "held_open"
+    end
+
+    local event = {
         door = CONFIG.door_number,
-        state = state,
+        event_type = event_type,
+        result = result,
         timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
-    })
+    }
+
+    if authorization_source ~= nil then
+        event.authorization_source = authorization_source
+    end
+
+    if authorization_reader ~= nil then
+        event.reader = authorization_reader
+    end
+
+    -- Keep state for normal open/closed events so that these
+    -- events remain compatible with the old API format.
+    if state ~= nil then
+        event.state = state
+    end
+
+    local body = cjson.encode(event)
 
     local protocol =
         CONFIG.use_https
@@ -625,14 +710,14 @@ local function send_door_event_to_master(state)
         if exit_code == 0 then
             log(
                 "Door event sent to master: "
-                .. state
+                .. event_type
                 .. " | door: "
                 .. tostring(CONFIG.door_number)
             )
         else
             log(
                 "Door event delivery to master failed: "
-                .. state
+                .. event_type
             )
         end
     end)
@@ -1134,6 +1219,31 @@ local function handle_authorization_client(client)
         else
             local event_door = tonumber(request_data.door)
             local state = tostring(request_data.state or "")
+            local event_type = tostring(request_data.event_type or "")
+
+            local authorization_source = request_data.authorization_source
+
+            if authorization_source ~= nil then
+                authorization_source = tostring(authorization_source)
+            end
+
+            local authorization_reader = tonumber(request_data.reader)
+
+            -- Backward compatibility with the old format:
+            -- { door = X, state = "open"/"closed" }
+            if event_type == "" then
+                if state == "open" then
+                    event_type = "door_open"
+                elseif state == "closed" then
+                    event_type = "door_closed"
+                end
+            end
+
+            local valid_event_type =
+                event_type == "door_open"
+                or event_type == "door_closed"
+                or event_type == "door_forced_open"
+                or event_type == "door_held_open"
 
             if not event_door or event_door < 1 then
                 status = "400 Bad Request"
@@ -1141,18 +1251,26 @@ local function handle_authorization_client(client)
                 response_body = cjson.encode({
                     error = "invalid door"
                 })
-            elseif state ~= "open"
-                and state ~= "closed" then
+            elseif not valid_event_type then
                 status = "400 Bad Request"
 
                 response_body = cjson.encode({
-                    error = "invalid state"
+                    error = "invalid event type"
                 })
             else
-                local event_type =
-                    state == "open"
-                    and "door_open"
-                    or "door_closed"
+                local result = tostring(request_data.result or "")
+
+                if result == "" then
+                    if event_type == "door_open" then
+                        result = "open"
+                    elseif event_type == "door_closed" then
+                        result = "closed"
+                    elseif event_type == "door_forced_open" then
+                        result = "forced_open"
+                    elseif event_type == "door_held_open" then
+                        result = "held_open"
+                    end
+                end
 
                 log(
                     "Remote door event: "
@@ -1164,7 +1282,9 @@ local function handle_authorization_client(client)
                 record_master_event({
                     event_type = event_type,
                     door = event_door,
-                    result = state,
+                    reader = authorization_reader,
+                    authorization_source = authorization_source,
+                    result = result,
                     source_device = "door" .. tostring(event_door)
                 })
 
@@ -1683,13 +1803,21 @@ local function main()
 
             CURRENT_DOOR_CONTACT_STATE = current_state
 
+            local authorization_source = nil
+            local authorization_reader = nil
+
+
             if current_state == "open" then
                 if has_pending_authorization() then
+                    authorization_source, authorization_reader =
+                        get_pending_authorization_info()
+
                     clear_pending_authorizations()
 
                     DOOR_STATE = "OPEN_AUTHORIZED"
 
-                    log("Door state: OPEN_AUTHORIZED")
+                    log("Door state: OPEN_AUTHORIZED - source: "
+                        .. tostring(authorization_source))
                 elseif CONFIG.door_mode == "single_sided"
                     and not CONFIG.request_to_exit_enabled then
                     DOOR_STATE = "OPEN_UNCLASSIFIED"
@@ -1708,6 +1836,11 @@ local function main()
                             result = "forced_open",
                             source_device = "door" .. tostring(CONFIG.door_number)
                         })
+                    elseif CONFIG.role == "slave" then
+                        send_door_event_to_master(
+                            "door_forced_open",
+                            "forced_open"
+                        )
                     end
 
                     if set_alarm_relay(true, false) then
@@ -1756,11 +1889,18 @@ local function main()
                 record_master_event({
                     event_type = event_type,
                     door = CONFIG.door_number,
+                    reader = authorization_reader,
+                    authorization_source = authorization_source,
                     result = current_state,
                     source_device = "door" .. tostring(CONFIG.door_number)
                 })
             elseif CONFIG.role == "slave" then
-                send_door_event_to_master(current_state)
+                send_door_event_to_master(
+                    event_type,
+                    current_state,
+                    authorization_source,
+                    authorization_reader
+                )
             end
         end)
     end
@@ -1809,12 +1949,6 @@ local function main()
             if last_state == nil then
                 last_state = current_state
                 candidate_state = current_state
-
-                log(
-                    "Request-to-exit initial state: "
-                    .. current_state
-                )
-
                 return
             end
 
