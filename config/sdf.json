@@ -330,7 +330,7 @@
               "type_properties": {
                 "widget": "input",
                 "min": 1,
-                "max": 65535,
+                "max": 8,
                 "step": 1
               },
               "default_value": 3,

@@ -26,6 +26,10 @@
 				<th>Door 2</th>
 				<th>Door 3</th>
 				<th>Door 4</th>
+				<th>Door 5</th>
+				<th>Door 6</th>
+				<th>Door 7</th>
+				<th>Door 8</th>
 				<th>Action</th>
 			</tr>
 		</thead>
@@ -51,6 +55,10 @@
 						"<td><input type='checkbox' class='door2'></td>" +
 						"<td><input type='checkbox' class='door3'></td>" +
 						"<td><input type='checkbox' class='door4'></td>" +
+						"<td><input type='checkbox' class='door5'></td>" +
+						"<td><input type='checkbox' class='door6'></td>" +
+						"<td><input type='checkbox' class='door7'></td>" +
+						"<td><input type='checkbox' class='door8'></td>" +
 						"<td>" +
 						"<button class='save-button'>Save</button>" +
 						"<span class='save-status'></span>" +
@@ -63,6 +71,11 @@
 					row.querySelector(".door2").checked = badge.door2 === "1";
 					row.querySelector(".door3").checked = badge.door3 === "1";
 					row.querySelector(".door4").checked = badge.door4 === "1";
+					row.querySelector(".door5").checked = badge.door5 === "1";
+					row.querySelector(".door6").checked = badge.door6 === "1";
+					row.querySelector(".door7").checked = badge.door7 === "1";
+					row.querySelector(".door8").checked = badge.door8 === "1";
+
 
 					row.querySelector(".save-button").addEventListener("click", function () {
 
@@ -75,7 +88,11 @@
 							door1: row.querySelector(".door1").checked ? "1" : "0",
 							door2: row.querySelector(".door2").checked ? "1" : "0",
 							door3: row.querySelector(".door3").checked ? "1" : "0",
-							door4: row.querySelector(".door4").checked ? "1" : "0"
+							door4: row.querySelector(".door4").checked ? "1" : "0",
+							door5: row.querySelector(".door5").checked ? "1" : "0",
+							door6: row.querySelector(".door6").checked ? "1" : "0",
+							door7: row.querySelector(".door7").checked ? "1" : "0",
+							door8: row.querySelector(".door8").checked ? "1" : "0"
 						};
 
 						fetch(

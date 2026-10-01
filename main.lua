@@ -3,9 +3,20 @@
 local uv = require("luv")
 local cjson = require("cjson")
 local socket = require("socket")
+local ssl = require("ssl")
 
 local CONFIG_FILE = "config.json"
 local DATABASE_FILE = "/mnt/data/access_control/access.csv"
+
+local TLS_DIRECTORY = "/mnt/data/access_control/tls"
+local TLS_CA_FILE = TLS_DIRECTORY .. "/ca.crt"
+local TLS_CERTIFICATE_FILE = TLS_DIRECTORY .. "/master.crt"
+local TLS_PRIVATE_KEY_FILE = TLS_DIRECTORY .. "/master.key"
+
+local TLS_MASTER_CERT_SHA256 =
+"9c0f741aa9172f2183af57d118c719fe9c6a31d5f97c0270265289bd5d3a9371"
+
+local HTTPS_API_PORT = 8443
 
 local DEFAULT_CONFIG = {
     role = "slave",
@@ -100,6 +111,50 @@ local function log(message)
     -- Barionet Flexa LOGS tab.
     local safe_message = tostring(message):gsub("'", "'\\''")
     os.execute("logger -t ACCESS_CONTROL '" .. safe_message .. "'")
+end
+
+local function create_tls_server_context()
+    local context, error_message =
+        ssl.newcontext({
+            mode = "server",
+            protocol = "tlsv1_2",
+            certificate = TLS_CERTIFICATE_FILE,
+            key = TLS_PRIVATE_KEY_FILE,
+            options = "all"
+        })
+
+    if not context then
+        log(
+            "Could not create TLS server context: "
+            .. tostring(error_message)
+        )
+
+        return nil
+    end
+
+    return context
+end
+
+local function create_tls_client_context()
+    local context, error_message =
+        ssl.newcontext({
+            mode = "client",
+            protocol = "tlsv1_2",
+            cafile = TLS_CA_FILE,
+            verify = "peer",
+            options = "all"
+        })
+
+    if not context then
+        log(
+            "Could not create TLS client context: "
+            .. tostring(error_message)
+        )
+
+        return nil
+    end
+
+    return context
 end
 
 -- ------------------------------------------------------------------
@@ -213,6 +268,7 @@ local function send_loki_item(item, on_complete)
             "--data-binary", "@-",
             url
         },
+
         stdio = { stdin_pipe, nil, nil }
     }, function(exit_code, term_signal)
         process:close()
@@ -519,6 +575,11 @@ local function request_authorization(badge_id, door, reader)
         reader = reader
     })
 
+    local master_api_port =
+        CONFIG.use_https
+        and HTTPS_API_PORT
+        or CONFIG.master_port
+
     local client = socket.tcp()
 
     if not client then
@@ -531,7 +592,7 @@ local function request_authorization(badge_id, door, reader)
     local success, error_message =
         client:connect(
             CONFIG.master_address,
-            CONFIG.master_port
+            master_api_port
         )
 
     if not success then
@@ -545,12 +606,83 @@ local function request_authorization(badge_id, door, reader)
         return false
     end
 
+    if CONFIG.use_https then
+        local tls_context =
+            create_tls_client_context()
+
+        if not tls_context then
+            client:close()
+            return false
+        end
+
+        local tls_client, wrap_error =
+            ssl.wrap(
+                client,
+                tls_context
+            )
+
+        if not tls_client then
+            log(
+                "TLS wrap failed: "
+                .. tostring(wrap_error)
+            )
+
+            client:close()
+            return false
+        end
+
+        tls_client:settimeout(5)
+
+        local handshake_ok,
+        handshake_error =
+            tls_client:dohandshake()
+
+        if not handshake_ok then
+            log(
+                "TLS handshake failed: "
+                .. tostring(handshake_error)
+            )
+
+            tls_client:close()
+            return false
+        end
+
+        local peer_certificate =
+            tls_client:getpeercertificate()
+
+        if not peer_certificate then
+            log("TLS certificate verification failed: no peer certificate")
+
+            tls_client:close()
+            return false
+        end
+
+        local peer_fingerprint =
+            peer_certificate:digest("sha256")
+
+        if not peer_fingerprint
+            or peer_fingerprint:lower()
+            ~= TLS_MASTER_CERT_SHA256:lower() then
+            log(
+                "TLS certificate verification failed: "
+                .. "unexpected master certificate"
+            )
+
+            tls_client:close()
+            return false
+        end
+
+        log("TLS master certificate verified")
+
+        client = tls_client
+    end
+
     local request =
         "POST /api/v1/access/check HTTP/1.1\r\n" ..
         "Host: " ..
         CONFIG.master_address ..
         ":" ..
-        CONFIG.master_port ..
+        master_api_port ..
         "\r\n" ..
         "X-API-Key: " ..
         CONFIG.api_key ..
@@ -680,29 +812,41 @@ send_door_event_to_master = function(event_type, result, authorization_source, a
         and "https://"
         or "http://"
 
+    local master_api_port =
+        CONFIG.use_https
+        and HTTPS_API_PORT
+        or CONFIG.master_port
+
     local url =
         protocol
         .. CONFIG.master_address
         .. ":"
-        .. tostring(CONFIG.master_port)
+        .. tostring(master_api_port)
         .. "/api/v1/door/event"
+    local curl_args = {
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--connect-timeout", "1",
+        "--max-time", "3",
+        "--output", "/dev/null",
+        "--header", "Content-Type: application/json",
+        "--header", "X-API-Key: " .. CONFIG.api_key,
+        "--data-binary", "@-"
+    }
 
+    if CONFIG.use_https then
+        table.insert(curl_args, "--cacert")
+        table.insert(curl_args, TLS_CA_FILE)
+    end
+
+    table.insert(curl_args, url)
     local stdin_pipe = uv.new_pipe(false)
     local process
 
     process = uv.spawn("/usr/bin/curl", {
-        args = {
-            "--silent",
-            "--show-error",
-            "--fail",
-            "--connect-timeout", "1",
-            "--max-time", "3",
-            "--output", "/dev/null",
-            "--header", "Content-Type: application/json",
-            "--header", "X-API-Key: " .. CONFIG.api_key,
-            "--data-binary", "@-",
-            url
-        },
+        args = curl_args,
+
         stdio = { stdin_pipe, nil, nil }
     }, function(exit_code, term_signal)
         process:close()
@@ -768,7 +912,7 @@ local function ensure_access_database()
         return false
     end
 
-    file:write("badge_id,name,door1,door2,door3,door4\n")
+    file:write("badge_id,name,door1,door2,door3,door4,door5,door6,door7,door8\n")
     file:close()
 
     log("Access database created")
@@ -801,7 +945,11 @@ local function load_access_database()
                 door1 = fields[3],
                 door2 = fields[4],
                 door3 = fields[5],
-                door4 = fields[6]
+                door4 = fields[6],
+                door5 = fields[7],
+                door6 = fields[8],
+                door7 = fields[9],
+                door8 = fields[10]
             }
         end
     end
@@ -846,7 +994,7 @@ local function save_access_database(database)
     end
 
     file:write(
-        "badge_id,name,door1,door2,door3,door4\n"
+        "badge_id,name,door1,door2,door3,door4,door5,door6,door7,door8\n"
     )
 
     for _, badge_id in ipairs(badge_ids) do
@@ -858,7 +1006,11 @@ local function save_access_database(database)
             .. tostring(badge.door1 or "0") .. ","
             .. tostring(badge.door2 or "0") .. ","
             .. tostring(badge.door3 or "0") .. ","
-            .. tostring(badge.door4 or "0") .. "\n"
+            .. tostring(badge.door4 or "0") .. ","
+            .. tostring(badge.door5 or "0") .. ","
+            .. tostring(badge.door6 or "0") .. ","
+            .. tostring(badge.door7 or "0") .. ","
+            .. tostring(badge.door8 or "0") .. "\n"
         )
     end
 
@@ -891,7 +1043,11 @@ local function learn_badge(database, badge_id)
         door1 = "1",
         door2 = "1",
         door3 = "1",
-        door4 = "1"
+        door4 = "1",
+        door5 = "1",
+        door6 = "1",
+        door7 = "1",
+        door8 = "1"
     }
 
     if not save_access_database(database) then
@@ -952,7 +1108,11 @@ local function get_badges_list(database)
             door1 = badge.door1,
             door2 = badge.door2,
             door3 = badge.door3,
-            door4 = badge.door4
+            door4 = badge.door4,
+            door5 = badge.door5,
+            door6 = badge.door6,
+            door7 = badge.door7,
+            door8 = badge.door8
         }
     end
 
@@ -988,11 +1148,42 @@ local function start_authorization_server()
     server:settimeout(0)
 
     log(
-        "Authorization API listening on port "
+        "HTTP Authorization API listening on port "
         .. tostring(CONFIG.master_port)
     )
 
     return server
+end
+
+local function start_https_authorization_server()
+    local tls_context =
+        create_tls_server_context()
+
+    if not tls_context then
+        log("Could not create HTTPS authorization server TLS context")
+        return nil, nil
+    end
+
+    local server, error_message =
+        socket.bind("*", HTTPS_API_PORT)
+
+    if not server then
+        log(
+            "Could not start HTTPS authorization server: "
+            .. tostring(error_message)
+        )
+
+        return nil, nil
+    end
+
+    server:settimeout(0)
+
+    log(
+        "HTTPS Authorization API listening on port "
+        .. tostring(HTTPS_API_PORT)
+    )
+
+    return server, tls_context
 end
 
 local function handle_authorization_client(client)
@@ -1137,11 +1328,27 @@ local function handle_authorization_client(client)
             local door4 =
                 tostring(request_data.door4 or "")
 
+            local door5 =
+                tostring(request_data.door5 or "")
+
+            local door6 =
+                tostring(request_data.door6 or "")
+
+            local door7 =
+                tostring(request_data.door7 or "")
+
+            local door8 =
+                tostring(request_data.door8 or "")
+
             local valid_permissions =
                 (door1 == "0" or door1 == "1")
                 and (door2 == "0" or door2 == "1")
                 and (door3 == "0" or door3 == "1")
                 and (door4 == "0" or door4 == "1")
+                and (door5 == "0" or door5 == "1")
+                and (door6 == "0" or door6 == "1")
+                and (door7 == "0" or door7 == "1")
+                and (door8 == "0" or door8 == "1")
 
             if not database then
                 status = "500 Internal Server Error"
@@ -1176,7 +1383,11 @@ local function handle_authorization_client(client)
                     door1 = door1,
                     door2 = door2,
                     door3 = door3,
-                    door4 = door4
+                    door4 = door4,
+                    door5 = door5,
+                    door6 = door6,
+                    door7 = door7,
+                    door8 = door8
                 }
 
                 if save_access_database(database) then
@@ -1662,12 +1873,23 @@ local function main()
     log("Configured role: " .. tostring(CONFIG.role) .. ", door: " .. tostring(CONFIG.door_number))
 
     local authorization_server = nil
+    local https_authorization_server = nil
+    local https_tls_context = nil
 
     if CONFIG.role == "master" then
-        authorization_server = start_authorization_server()
+        authorization_server =
+            start_authorization_server()
 
         if not authorization_server then
-            log("Failed to start authorization API")
+            log("Failed to start HTTP authorization API")
+        end
+
+        https_authorization_server,
+        https_tls_context =
+            start_https_authorization_server()
+
+        if not https_authorization_server then
+            log("Failed to start HTTPS authorization API")
         end
     end
 
@@ -1702,6 +1924,76 @@ local function main()
             end
         )
     end
+
+    local https_authorization_poller = nil
+
+    if https_authorization_server then
+        local https_server_fd =
+            https_authorization_server:getfd()
+
+        https_authorization_poller =
+            assert(uv.new_poll(https_server_fd))
+
+        https_authorization_poller:start(
+            "r",
+            function(err, events)
+                if err then
+                    log(
+                        "HTTPS authorization server poll error: "
+                        .. tostring(err)
+                    )
+                    return
+                end
+
+                if events
+                    and events:find("r", 1, true) then
+                    local client =
+                        https_authorization_server:accept()
+
+                    if client then
+                        client:settimeout(5)
+
+                        local tls_client, wrap_error =
+                            ssl.wrap(
+                                client,
+                                https_tls_context
+                            )
+
+                        if not tls_client then
+                            log(
+                                "TLS wrap failed: "
+                                .. tostring(wrap_error)
+                            )
+
+                            client:close()
+                            return
+                        end
+
+                        tls_client:settimeout(5)
+
+                        local handshake_ok,
+                        handshake_error =
+                            tls_client:dohandshake()
+
+                        if not handshake_ok then
+                            log(
+                                "TLS handshake failed: "
+                                .. tostring(handshake_error)
+                            )
+
+                            tls_client:close()
+                            return
+                        end
+
+                        handle_authorization_client(
+                            tls_client
+                        )
+                    end
+                end
+            end
+        )
+    end
+
 
     if CONFIG.reader1_enabled then
         local reader1 = start_wiegand_reader("/dev/wiegand0", 1)
