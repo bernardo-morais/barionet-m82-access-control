@@ -1414,6 +1414,60 @@ local function handle_authorization_client(client)
             end
         end
     elseif method == "POST"
+        and path == "/api/v1/badges/delete" then
+        if not request_data then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "invalid json"
+            })
+        else
+            local delete_badge_id =
+                tostring(request_data.badge_id or "")
+
+            if not database then
+                status = "500 Internal Server Error"
+
+                response_body = cjson.encode({
+                    error = "database unavailable"
+                })
+            elseif delete_badge_id == ""
+                or not database[delete_badge_id] then
+                status = "404 Not Found"
+
+                response_body = cjson.encode({
+                    error = "badge not found"
+                })
+            else
+                local deleted_badge =
+                    database[delete_badge_id]
+
+                database[delete_badge_id] = nil
+
+                if save_access_database(database) then
+                    status = "200 OK"
+
+                    response_body = cjson.encode({
+                        result = "deleted"
+                    })
+
+                    log(
+                        "Badge deleted: "
+                        .. delete_badge_id
+                    )
+                else
+                    database[delete_badge_id] =
+                        deleted_badge
+
+                    status = "500 Internal Server Error"
+
+                    response_body = cjson.encode({
+                        error = "could not save database"
+                    })
+                end
+            end
+        end
+    elseif method == "POST"
         and path == "/api/v1/door/event" then
         if api_key ~= CONFIG.api_key then
             status = "401 Unauthorized"

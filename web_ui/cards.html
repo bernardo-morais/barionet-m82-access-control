@@ -4,12 +4,132 @@
 <head>
 	<meta charset="utf-8">
 	<title>Cards</title>
+
+	<style>
+		body {
+			font-family: Arial, Helvetica, sans-serif;
+			margin: 12px;
+			background: #f5f6f8;
+			color: #222;
+		}
+
+		h1 {
+			margin-top: 0;
+			margin-bottom: 4px;
+			font-size: 22px;
+		}
+
+		p {
+			margin-top: 0;
+			margin-bottom: 10px;
+			color: #666;
+		}
+
+		button {
+			padding: 6px 10px;
+			margin: 0 4px 6px 0;
+			border: 1px solid #bbb;
+			border-radius: 5px;
+			background: #fff;
+			cursor: pointer;
+			font-size: 14px;
+		}
+
+		button:hover {
+			background: #e9e9e9;
+		}
+
+		.save-button {
+			background: #2f6fed;
+			color: white;
+			border-color: #2f6fed;
+		}
+
+		.save-button:hover {
+			background: #245ac2;
+		}
+
+		.delete-button {
+			background: #d64545;
+			color: white;
+			border-color: #d64545;
+		}
+
+		.delete-button:hover {
+			background: #b93636;
+		}
+
+		table {
+			width: 100%;
+			border-collapse: collapse;
+			background: white;
+			border: 1px solid #d6d6d6;
+			box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+		}
+
+		th {
+			background: #eeeeee;
+			font-weight: bold;
+			padding: 6px 5px;
+			border: 1px solid #d6d6d6;
+			text-align: center;
+			white-space: nowrap;
+		}
+
+		td {
+			padding: 5px 5px;
+			border: 1px solid #e0e0e0;
+			text-align: center;
+			vertical-align: middle;
+		}
+
+		tr:nth-child(even) {
+			background: #fafafa;
+		}
+
+		tr:hover {
+			background: #f1f5ff;
+		}
+
+		.badge-id {
+			font-family: monospace;
+			font-weight: bold;
+			white-space: nowrap;
+		}
+
+		.badge-name {
+			width: 140px;
+			padding: 4px 6px;
+			border: 1px solid #bbb;
+			border-radius: 4px;
+		}
+
+		input[type="checkbox"] {
+			width: 20px;
+			height: 20px;
+			cursor: pointer;
+		}
+
+		.permission-cell {
+			cursor: pointer;
+		}
+
+		.save-status {
+			display: block;
+			margin-top: 2px;
+			font-size: 12px;
+			min-height: 14px;
+			color: #000000;
+		}
+	</style>
 </head>
 
 <body>
 	<h1>Barionet M82 Access Control</h1>
 
 	<p>Cards web interface is working.</p>
+
+	<button id="refresh-cards">Refresh</button>
 
 	<button id="download-csv">Download CSV</button>
 
@@ -61,6 +181,7 @@
 						"<td><input type='checkbox' class='door8'></td>" +
 						"<td>" +
 						"<button class='save-button'>Save</button>" +
+						"<button class='delete-button'>Delete</button>" +
 						"<span class='save-status'></span>" +
 						"</td>";
 
@@ -75,6 +196,19 @@
 					row.querySelector(".door6").checked = badge.door6 === "1";
 					row.querySelector(".door7").checked = badge.door7 === "1";
 					row.querySelector(".door8").checked = badge.door8 === "1";
+
+					for (let door = 1; door <= 8; door++) {
+						const checkbox = row.querySelector(".door" + door);
+						const cell = checkbox.parentElement;
+
+						cell.classList.add("permission-cell");
+
+						cell.addEventListener("click", function (event) {
+							if (event.target !== checkbox) {
+								checkbox.checked = !checkbox.checked;
+							}
+						});
+					}
 
 
 					row.querySelector(".save-button").addEventListener("click", function () {
@@ -121,12 +255,57 @@
 							});
 					});
 
+					row.querySelector(".delete-button").addEventListener("click", function () {
+
+						const confirmed = window.confirm(
+							"Delete badge " + badge.badge_id + "?"
+						);
+
+						if (!confirmed) {
+							return;
+						}
+
+						const status = row.querySelector(".save-status");
+						status.textContent = "Deleting...";
+
+						fetch(
+							"http://" + window.location.hostname + ":8080/api/v1/badges/delete",
+							{
+								method: "POST",
+								headers: {
+									"Content-Type": "application/json"
+								},
+								body: JSON.stringify({
+									badge_id: badge.badge_id
+								})
+							}
+						)
+							.then(function (response) {
+								return response.json();
+							})
+							.then(function (result) {
+								if (result.result === "deleted") {
+									row.remove();
+								} else {
+									status.textContent = "Delete failed!";
+								}
+							})
+							.catch(function (error) {
+								status.textContent = "Delete failed!";
+								console.error("Error deleting badge:", error);
+							});
+					});
+
 					table.appendChild(row);
 				});
 			})
 			.catch(function (error) {
 				console.error("Error loading badges:", error);
 			});
+
+		document.getElementById("refresh-cards").addEventListener("click", function () {
+			window.location.reload();
+		});
 
 		document.getElementById("download-csv").addEventListener("click", function () {
 			const url = "http://" + window.location.hostname +
