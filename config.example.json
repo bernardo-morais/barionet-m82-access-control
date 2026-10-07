@@ -1,20 +1,35 @@
 {
     "AppParam": {
         "access_control": {
+            "role": "slave",
+            "door_number": 3,
+
             "master_address": "192.168.1.100",
             "master_port": 8080,
             "api_key": "example-secret-key",
             "use_https": false,
+
             "reader1_enabled": true,
             "reader2_enabled": true,
+
             "door_mode": "secured_both_sides",
             "unlock_time_ms": 3000,
+
             "door_contact_enabled": true,
+            "door_contact_input": 1,
             "door_contact_active_state": "open",
+            "door_open_timeout_ms": 30000,
+
+            "request_to_exit_enabled": false,
+            "request_to_exit_input": 2,
+            "request_to_exit_active_state": "high",
+
             "alarm_relay_enabled": true,
+
+            "learning_mode": false,
+
             "loki_enabled": true,
-            "role": "slave",
-            "door_number": 3,
+            "loki_url": "http://192.168.1.200:3100",
             "log_door_events_to_loki": true
         }
     }

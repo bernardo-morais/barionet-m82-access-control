@@ -39,7 +39,11 @@ local function load_access_database()
                 door1 = fields[3],
                 door2 = fields[4],
                 door3 = fields[5],
-                door4 = fields[6]
+                door4 = fields[6],
+                door5 = fields[7],
+                door6 = fields[8],
+                door7 = fields[9],
+                door8 = fields[10]
             }
         end
     end
@@ -83,7 +87,6 @@ local server = assert(socket.bind("*", PORT))
 print("Authorization API listening on port " .. PORT)
 
 while true do
-
     local client = server:accept()
 
     client:settimeout(5)
@@ -91,11 +94,9 @@ while true do
     local request_line = client:receive("*l")
 
     if request_line then
-
         local headers = {}
 
         while true do
-
             local line = client:receive("*l")
 
             if not line or line == "" then
@@ -142,10 +143,10 @@ while true do
         if body ~= "" then
             local ok, decoded = pcall(cjson.decode, body)
 
-            if ok then
+            if ok and type(decoded) == "table" then
                 request_data = decoded
             else
-                print("JSON decode error: " .. tostring(decoded))
+                print("Invalid JSON request")
             end
         end
 
@@ -169,60 +170,63 @@ while true do
 
         if method ~= "POST"
             or path ~= "/api/v1/access/check" then
-
             status = "404 Not Found"
 
             response_body = cjson.encode({
                 error = "not found"
             })
-
-
         elseif api_key ~= "example-secret-key" then
-
             status = "401 Unauthorized"
 
             response_body = cjson.encode({
                 error = "invalid api key"
             })
-
-
         elseif not request_data then
-            
             status = "400 Bad Request"
 
             response_body = cjson.encode({
                 error = "invalid json"
             })
         elseif badge_id == nil or door == nil or reader == nil then
-
             status = "400 Bad Request"
 
             response_body = cjson.encode({
                 error = "missing required fields"
             })
-        else
+        elseif type(door) ~= "number"
+            or door % 1 ~= 0
+            or door < 1
+            or door > 8 then
+            status = "400 Bad Request"
 
+            response_body = cjson.encode({
+                error = "invalid door"
+            })
+        elseif type(reader) ~= "number"
+            or (reader ~= 1 and reader ~= 2) then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "invalid reader"
+            })
+        else
             status = "200 OK"
 
             local authorized = is_authorized(database, badge_id, door)
 
             if authorized then
-                
                 print("Authorization result: ALLOW")
 
                 response_body = cjson.encode({
                     result = "allow"
                 })
             else
-                
                 print("Authorization result: DENY")
 
                 response_body = cjson.encode({
                     result = "deny"
                 })
-
             end
-            
         end
 
 
@@ -236,7 +240,6 @@ while true do
 
 
         client:send(response)
-
     end
 
     client:close()

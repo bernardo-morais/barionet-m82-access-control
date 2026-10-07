@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
     <meta charset="UTF-8">
     <title>Access Control Logs</title>
@@ -26,7 +27,8 @@
             width: 100%;
         }
 
-        th, td {
+        th,
+        td {
             border: 1px solid #ccc;
             padding: 8px;
             text-align: left;
@@ -44,98 +46,107 @@
 
 <body>
 
-<h1>Master Event Log</h1>
+    <h1>Master Event Log</h1>
 
-<button onclick="loadLogs()">Refresh</button>
-<button onclick="downloadLogs()">Download CSV</button>
-<button onclick="window.location.href='cards.html'">Back to Cards</button>
+    <button onclick="loadLogs()">Refresh</button>
+    <button onclick="downloadLogs()">Download CSV</button>
+    <button onclick="window.location.href='cards.html'">Back to Cards</button>
 
-<div id="message"></div>
+    <div id="message"></div>
 
-<table>
-    <thead>
-        <tr>
-            <th>Timestamp</th>
-            <th>Event</th>
-            <th>Door</th>
-            <th>Reader</th>
-            <th>Badge ID</th>
-            <th>Name</th>
-            <th>Result</th>
-            <th>Source</th>
-        </tr>
-    </thead>
+    <table>
+        <thead>
+            <tr>
+                <th>Timestamp</th>
+                <th>Event</th>
+                <th>Door</th>
+                <th>Reader</th>
+                <th>Badge ID</th>
+                <th>Name</th>
+                <th>Result</th>
+                <th>Source</th>
+            </tr>
+        </thead>
 
-    <tbody id="logsTableBody">
-    </tbody>
-</table>
+        <tbody id="logsTableBody">
+        </tbody>
+    </table>
 
-<script>
-    const API_BASE =
-        "http://" + window.location.hostname + ":8080";
+    <script>
+        const API_BASE =
+            "http://" + window.location.hostname + ":8080";
 
-    async function loadLogs() {
-        const tableBody =
-            document.getElementById("logsTableBody");
+        async function loadLogs() {
+            const tableBody =
+                document.getElementById("logsTableBody");
 
-        const message =
-            document.getElementById("message");
+            const message =
+                document.getElementById("message");
 
-        tableBody.innerHTML = "";
-        message.textContent = "Loading...";
+            tableBody.innerHTML = "";
+            message.textContent = "Loading...";
 
-        try {
-            const response =
-                await fetch(API_BASE + "/api/v1/log");
+            try {
+                const response =
+                    await fetch(API_BASE + "/api/v1/log");
 
-            if (!response.ok) {
-                throw new Error(
-                    "HTTP error " + response.status
-                );
-            }
+                if (!response.ok) {
+                    throw new Error(
+                        "HTTP error " + response.status
+                    );
+                }
 
-            const events = await response.json();
+                const events = await response.json();
 
-            if (events.length === 0) {
+                if (events.length === 0) {
+                    message.textContent =
+                        "No events in RAM log.";
+                    return;
+                }
+
                 message.textContent =
-                    "No events in RAM log.";
-                return;
+                    events.length + " event(s)";
+
+                for (const event of events) {
+                    const row =
+                        document.createElement("tr");
+
+                    const values = [
+                        event.timestamp || "",
+                        event.event_type || "",
+                        event.door ?? "",
+                        event.reader ?? "",
+                        event.badge_id || "",
+                        event.name || "",
+                        event.result || "",
+                        event.source_device || ""
+                    ];
+
+                    for (const value of values) {
+                        const cell =
+                            document.createElement("td");
+
+                        cell.textContent = value;
+                        row.appendChild(cell);
+                    }
+
+                    tableBody.appendChild(row);
+                }
+
+            } catch (error) {
+                message.textContent =
+                    "Error loading logs: " + error.message;
             }
-
-            message.textContent =
-                events.length + " event(s)";
-
-            for (const event of events) {
-                const row =
-                    document.createElement("tr");
-
-                row.innerHTML = `
-                    <td>${event.timestamp || ""}</td>
-                    <td>${event.event_type || ""}</td>
-                    <td>${event.door ?? ""}</td>
-                    <td>${event.reader ?? ""}</td>
-                    <td>${event.badge_id || ""}</td>
-                    <td>${event.name || ""}</td>
-                    <td>${event.result || ""}</td>
-                    <td>${event.source_device || ""}</td>
-                `;
-
-                tableBody.appendChild(row);
-            }
-
-        } catch (error) {
-            message.textContent =
-                "Error loading logs: " + error.message;
         }
-    }
 
-    function downloadLogs() {
-        window.location.href =
-            API_BASE + "/api/v1/log/download";
-    }
+        function downloadLogs() {
+            window.location.href =
+                API_BASE + "/api/v1/log/download";
+        }
 
-    loadLogs();
-</script>
+        loadLogs();
+    </script>
 
 </body>
+
 </html>

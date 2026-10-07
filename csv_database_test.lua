@@ -42,7 +42,11 @@ local function load_access_database()
                 door1 = fields[3],
                 door2 = fields[4],
                 door3 = fields[5],
-                door4 = fields[6]
+                door4 = fields[6],
+                door5 = fields[7],
+                door6 = fields[8],
+                door7 = fields[9],
+                door8 = fields[10]
             }
 
         end

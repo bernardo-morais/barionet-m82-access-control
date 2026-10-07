@@ -1,13 +1,14 @@
 local socket = require("socket")
 local cjson = require("cjson")
 
-local MASTER_ADDRESS = "192.168.20.61"
+-- Standalone HTTP authorization test.
+-- The production HTTP/HTTPS client is implemented in main.lua.
+local MASTER_ADDRESS = "192.168.20.88"
 local MASTER_PORT = 8080
 local API_KEY = "example-secret-key"
 
 
 local function request_authorization(badge_id, door, reader)
-
     local body = cjson.encode({
         badge_id = badge_id,
         door = door,
@@ -87,13 +88,23 @@ local function request_authorization(badge_id, door, reader)
         return false
     end
 
+    local status_code = tonumber(
+        response_headers:match("^HTTP/%d+%.%d+%s+(%d+)")
+    )
+
+    if status_code ~= 200 then
+        print("Authorization request failed: HTTP "
+            .. tostring(status_code))
+
+        return false
+    end
+
 
     local ok, decoded =
         pcall(cjson.decode, response_body)
 
-
-    if not ok then
-        print("Invalid JSON response: " .. tostring(decoded))
+    if not ok or type(decoded) ~= "table" then
+        print("Invalid JSON response")
 
         return false
     end

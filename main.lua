@@ -438,25 +438,57 @@ local function start_authorization_window(source)
     end)
 end
 
-local function deactivate_door_relay()
-    if not DOOR_RELAY_ACTIVE then
+local function deactivate_door_relay(force)
+    if not force and not DOOR_RELAY_ACTIVE then
         return true
     end
 
+    local relay
+
     local success, error_message = pcall(function()
-        local relay = io.open(RELAY1_VALUE, "w")
+        local open_error
+        relay, open_error = io.open(RELAY1_VALUE, "w")
 
         if not relay then
-            error("Could not open relay file for writing")
+            error(
+                "Could not open relay file for writing: "
+                .. tostring(open_error),
+                0
+            )
         end
 
-        relay:write("0")
-        relay:close()
+        local written, write_error = relay:write("0")
+
+        -- Close even when write() reports a failure.
+        local closed, close_error = relay:close()
+        relay = nil
+
+        if not written then
+            error(
+                "Could not write door relay value: "
+                .. tostring(write_error),
+                0
+            )
+        end
+
+        if not closed then
+            error(
+                "Could not close door relay file: "
+                .. tostring(close_error),
+                0
+            )
+        end
 
         DOOR_RELAY_ACTIVE = false
-
         log("Relay deactivated")
     end)
+
+    -- Also attempt cleanup if an operation raised an exception.
+    if relay then
+        pcall(function()
+            relay:close()
+        end)
+    end
 
     if not success then
         log("Relay control error: " .. tostring(error_message))
@@ -467,31 +499,77 @@ local function deactivate_door_relay()
 end
 
 local function open_access()
+    local relay
+    local activation_attempted = false
+
     local success, error_message = pcall(function()
-        local relay = io.open(RELAY1_VALUE, "w")
+        local open_error
+        relay, open_error = io.open(RELAY1_VALUE, "w")
 
         if not relay then
-            error("Could not open relay file for writing")
+            error(
+                "Could not open relay file for writing: "
+                .. tostring(open_error),
+                0
+            )
         end
 
-        relay:write("1")
-        relay:close()
-
-        DOOR_RELAY_ACTIVE = true
-
-        log("Relay activated")
-
-        -- Restart the timer whenever access is granted.
+        -- Prepare the shutdown before attempting activation.
         RELAY_TIMER:stop()
 
         RELAY_TIMER:start(CONFIG.unlock_time_ms, 0, function()
-            deactivate_door_relay()
+            deactivate_door_relay(true)
         end)
+
+        -- Until a successful shutdown, treat the relay as possibly active.
+        activation_attempted = true
+        DOOR_RELAY_ACTIVE = true
+
+        local written, write_error = relay:write("1")
+
+        -- Close even when write() reports a failure.
+        local closed, close_error = relay:close()
+        relay = nil
+
+        if not written then
+            error(
+                "Could not write door relay value: "
+                .. tostring(write_error),
+                0
+            )
+        end
+
+        if not closed then
+            error(
+                "Could not close door relay file: "
+                .. tostring(close_error),
+                0
+            )
+        end
+
+        log("Relay activated")
     end)
+
+    if relay then
+        pcall(function()
+            relay:close()
+        end)
+    end
 
     if not success then
         log("Relay control error: " .. tostring(error_message))
+
+        if activation_attempted then
+            -- A failed operation may still have changed the hardware.
+            if deactivate_door_relay(true) then
+                RELAY_TIMER:stop()
+            end
+        end
+
+        return false
     end
+
+    return true
 end
 
 -- ------------------------------------------------------------------
@@ -515,17 +593,67 @@ local function set_alarm_relay(active, simulation)
         return true
     end
 
-    local relay, err = io.open(RELAY2_VALUE, "w")
+    local relay
 
-    if not relay then
-        log("Alarm relay error: " .. tostring(err))
-        return false
+    local success, error_message = pcall(function()
+        local open_error
+        relay, open_error = io.open(RELAY2_VALUE, "w")
+
+        if not relay then
+            error(
+                "Could not open alarm relay file for writing: "
+                .. tostring(open_error),
+                0
+            )
+        end
+
+        -- An activation attempt may change the hardware even if
+        -- writing or closing subsequently reports an error.
+        if active then
+            ALARM_ACTIVE = true
+        end
+
+        local written, write_error =
+            relay:write(active and "1" or "0")
+
+        local closed, close_error = relay:close()
+        relay = nil
+
+        if not written then
+            error(
+                "Could not write alarm relay value: "
+                .. tostring(write_error),
+                0
+            )
+        end
+
+        if not closed then
+            error(
+                "Could not close alarm relay file: "
+                .. tostring(close_error),
+                0
+            )
+        end
+
+        ALARM_ACTIVE = active
+
+        log(
+            active
+            and "Alarm relay activated"
+            or "Alarm relay deactivated"
+        )
+    end)
+
+    if relay then
+        pcall(function()
+            relay:close()
+        end)
     end
 
-    relay:write(active and "1" or "0")
-    relay:close()
-
-    log(active and "Alarm relay activated" or "Alarm relay deactivated")
+    if not success then
+        log("Alarm relay error: " .. tostring(error_message))
+        return false
+    end
 
     return true
 end
@@ -568,195 +696,313 @@ local function start_door_open_timer()
 end
 
 
-local function request_authorization(badge_id, door, reader)
-    local body = cjson.encode({
-        badge_id = badge_id,
-        door = door,
-        reader = reader
-    })
+-- Runs in a separate Lua state.
+-- All required settings arrive through settings_json.
+local function authorization_network_worker(settings_json)
+    local client
+    local tls_verified = false
 
-    local master_api_port =
-        CONFIG.use_https
-        and HTTPS_API_PORT
-        or CONFIG.master_port
+    local ok, result = pcall(function()
+        local socket = require("socket")
+        local ssl = require("ssl")
+        local cjson = require("cjson")
 
-    local client = socket.tcp()
+        local settings = cjson.decode(settings_json)
 
-    if not client then
-        log("Could not create TCP socket")
-        return false
-    end
-
-    client:settimeout(5)
-
-    local success, error_message =
-        client:connect(
-            CONFIG.master_address,
-            master_api_port
-        )
-
-    if not success then
-        log(
-            "Could not connect to master: "
-            .. tostring(error_message)
-        )
-
-        client:close()
-
-        return false
-    end
-
-    if CONFIG.use_https then
-        local tls_context =
-            create_tls_client_context()
-
-        if not tls_context then
-            client:close()
-            return false
+        local function fail(message)
+            error(message, 0)
         end
 
-        local tls_client, wrap_error =
-            ssl.wrap(
+        local body = cjson.encode({
+            badge_id = settings.badge_id,
+            door = settings.door,
+            reader = settings.reader
+        })
+
+        local socket_error
+        client, socket_error = socket.tcp()
+
+        if not client then
+            fail(
+                "Could not create TCP socket: "
+                .. tostring(socket_error)
+            )
+        end
+
+        client:settimeout(5)
+
+        local connected, connect_error = client:connect(
+            settings.master_address,
+            settings.master_port
+        )
+
+        if not connected then
+            fail(
+                "Could not connect to master: "
+                .. tostring(connect_error)
+            )
+        end
+
+        if settings.use_https then
+            local context, context_error = ssl.newcontext({
+                mode = "client",
+                protocol = "tlsv1_2",
+                cafile = settings.ca_file,
+                verify = "peer",
+                options = "all"
+            })
+
+            if not context then
+                fail(
+                    "Could not create TLS client context: "
+                    .. tostring(context_error)
+                )
+            end
+
+            local tls_client, wrap_error = ssl.wrap(
                 client,
-                tls_context
+                context
             )
 
-        if not tls_client then
-            log(
-                "TLS wrap failed: "
-                .. tostring(wrap_error)
-            )
+            if not tls_client then
+                fail(
+                    "TLS wrap failed: "
+                    .. tostring(wrap_error)
+                )
+            end
 
+            client = tls_client
+            client:settimeout(5)
+
+            local handshake_ok, handshake_error =
+                client:dohandshake()
+
+            if not handshake_ok then
+                fail(
+                    "TLS handshake failed: "
+                    .. tostring(handshake_error)
+                )
+            end
+
+            local certificate = client:getpeercertificate()
+
+            if not certificate then
+                fail(
+                    "TLS certificate verification failed: "
+                    .. "no peer certificate"
+                )
+            end
+
+            local fingerprint = certificate:digest("sha256")
+
+            if not fingerprint
+                or fingerprint:lower()
+                ~= settings.master_fingerprint:lower() then
+                fail(
+                    "TLS certificate verification failed: "
+                    .. "unexpected master certificate"
+                )
+            end
+
+            tls_verified = true
+        end
+
+        local request =
+            "POST /api/v1/access/check HTTP/1.1\r\n"
+            .. "Host: "
+            .. settings.master_address
+            .. ":"
+            .. tostring(settings.master_port)
+            .. "\r\n"
+            .. "X-API-Key: "
+            .. settings.api_key
+            .. "\r\n"
+            .. "Content-Type: application/json\r\n"
+            .. "Content-Length: "
+            .. tostring(#body)
+            .. "\r\n"
+            .. "Connection: close\r\n"
+            .. "\r\n"
+            .. body
+
+        local sent, send_error = client:send(request)
+
+        if not sent or sent ~= #request then
+            fail(
+                "Send error: "
+                .. tostring(send_error or "incomplete request")
+            )
+        end
+
+        local response, receive_error = client:receive("*a")
+
+        if not response then
+            fail(
+                "Receive error: "
+                .. tostring(receive_error)
+            )
+        end
+
+        local response_headers, response_body =
+            response:match("^(.-)\r\n\r\n(.*)$")
+
+        if not response_headers or not response_body then
+            fail("Invalid HTTP response")
+        end
+
+        local status_code = tonumber(
+            response_headers:match(
+                "^HTTP/%d+%.%d+%s+(%d+)%s"
+            )
+        )
+
+        if status_code ~= 200 then
+            fail(
+                "Authorization request failed: HTTP "
+                .. tostring(status_code)
+            )
+        end
+
+        local decoded_ok, decoded =
+            pcall(cjson.decode, response_body)
+
+        if not decoded_ok or type(decoded) ~= "table" then
+            fail("Invalid JSON authorization response")
+        end
+
+        if decoded.result == "allow" then
+            return true
+        end
+
+        if decoded.result == "deny" then
+            return false
+        end
+
+        fail("Invalid authorization result")
+    end)
+
+    -- Also close the connection when an operation fails.
+    if client then
+        pcall(function()
             client:close()
-            return false
-        end
-
-        tls_client:settimeout(5)
-
-        local handshake_ok,
-        handshake_error =
-            tls_client:dohandshake()
-
-        if not handshake_ok then
-            log(
-                "TLS handshake failed: "
-                .. tostring(handshake_error)
-            )
-
-            tls_client:close()
-            return false
-        end
-
-        local peer_certificate =
-            tls_client:getpeercertificate()
-
-        if not peer_certificate then
-            log("TLS certificate verification failed: no peer certificate")
-
-            tls_client:close()
-            return false
-        end
-
-        local peer_fingerprint =
-            peer_certificate:digest("sha256")
-
-        if not peer_fingerprint
-            or peer_fingerprint:lower()
-            ~= TLS_MASTER_CERT_SHA256:lower() then
-            log(
-                "TLS certificate verification failed: "
-                .. "unexpected master certificate"
-            )
-
-            tls_client:close()
-            return false
-        end
-
-        log("TLS master certificate verified")
-
-        client = tls_client
+        end)
     end
-
-    local request =
-        "POST /api/v1/access/check HTTP/1.1\r\n" ..
-        "Host: " ..
-        CONFIG.master_address ..
-        ":" ..
-        master_api_port ..
-        "\r\n" ..
-        "X-API-Key: " ..
-        CONFIG.api_key ..
-        "\r\n" ..
-        "Content-Type: application/json\r\n" ..
-        "Content-Length: " ..
-        #body ..
-        "\r\n" ..
-        "Connection: close\r\n" ..
-        "\r\n" ..
-        body
-
-    local sent, send_error =
-        client:send(request)
-
-    if not sent then
-        log(
-            "Send error: "
-            .. tostring(send_error)
-        )
-
-        client:close()
-
-        return false
-    end
-
-    local response, receive_error =
-        client:receive("*a")
-
-
-    client:close()
-
-
-    if not response then
-        log(
-            "Receive error: "
-            .. tostring(receive_error)
-        )
-
-        return false
-    end
-
-
-    local _, response_body =
-        response:match("^(.-)\r\n\r\n(.*)$")
-
-
-    if not response_body then
-        log("Invalid HTTP response")
-
-        return false
-    end
-
-
-    local ok, decoded =
-        pcall(cjson.decode, response_body)
-
 
     if not ok then
-        log(
-            "Invalid JSON response: "
-            .. tostring(decoded)
+        return false, tls_verified, tostring(result)
+    end
+
+    return result == true, tls_verified, ""
+end
+
+
+-- Keep authorization requests in their reading order.
+local authorization_queue = {}
+local authorization_worker = nil
+local start_next_authorization
+
+start_next_authorization = function()
+    if authorization_worker or #authorization_queue == 0 then
+        return
+    end
+
+    local job = table.remove(authorization_queue, 1)
+
+    local function finish(authorized, tls_verified, message)
+        if tls_verified then
+            log("TLS master certificate verified")
+        end
+
+        if message and message ~= "" then
+            log(message)
+        end
+
+        local callback_ok, callback_error = pcall(
+            job.callback,
+            authorized == true
         )
 
-        return false
+        if not callback_ok then
+            log(
+                "Authorization callback failed: "
+                .. tostring(callback_error)
+            )
+        end
+
+        authorization_worker = nil
+        start_next_authorization()
     end
 
+    local created, worker_or_error = pcall(
+        uv.new_work,
+        authorization_network_worker,
+        finish
+    )
 
-    if decoded.result == "allow" then
-        return true
+    if not created or not worker_or_error then
+        finish(
+            false,
+            false,
+            "Could not create authorization worker: "
+            .. tostring(worker_or_error)
+        )
+        return
     end
 
+    authorization_worker = worker_or_error
 
-    return false
+    local queue_ok, queued, queue_error = pcall(function()
+        return authorization_worker:queue(job.settings_json)
+    end)
+
+    if not queue_ok or not queued then
+        finish(
+            false,
+            false,
+            "Could not queue authorization request: "
+            .. tostring(
+                queue_ok and queue_error or queued
+            )
+        )
+    end
+end
+
+
+local function request_authorization(
+    badge_id,
+    door,
+    reader,
+    callback
+)
+    local encoded_ok, settings_json = pcall(
+        cjson.encode,
+        {
+            badge_id = badge_id,
+            door = door,
+            reader = reader,
+            master_address = CONFIG.master_address,
+            master_port = CONFIG.use_https
+                and HTTPS_API_PORT
+                or CONFIG.master_port,
+            api_key = CONFIG.api_key,
+            use_https = CONFIG.use_https,
+            ca_file = TLS_CA_FILE,
+            master_fingerprint = TLS_MASTER_CERT_SHA256
+        }
+    )
+
+    if not encoded_ok then
+        log("Could not prepare authorization request")
+        callback(false)
+        return
+    end
+
+    table.insert(authorization_queue, {
+        settings_json = settings_json,
+        callback = callback
+    })
+
+    start_next_authorization()
 end
 
 send_door_event_to_master = function(event_type, result, authorization_source, authorization_reader)
@@ -883,78 +1129,150 @@ end
 -- ACCESS DATABASE
 -- ------------------------------------------------------------------
 
-local function split_csv_line(line)
-    line = line:gsub("\r$", "")
+local function encode_csv_field(value)
+    value = tostring(value)
 
-    local fields = {}
-
-    for field in (line .. ","):gmatch("(.-),") do
-        fields[#fields + 1] = field
+    if value:find('[,"\r\n]') then
+        return '"' .. value:gsub('"', '""') .. '"'
     end
 
-    return fields
+    return value
 end
 
-local function ensure_access_database()
-    os.execute("mkdir -p /mnt/data/access_control")
+-- Quote badge IDs only; preserve the legacy representation of names.
+local function parse_csv_records(text)
+    local records, fields, chars = {}, {}, {}
+    local quoted, after_quote, started = false, false, false
+    local i = 1
 
-    local file = io.open(DATABASE_FILE, "r")
-
-    if file then
-        file:close()
-        return true
+    local function finish_field()
+        fields[#fields + 1] = table.concat(chars)
+        chars = {}
+        after_quote = false
     end
 
-    file = io.open(DATABASE_FILE, "w")
-
-    if not file then
-        log("Could not create access database")
-        return false
+    local function finish_record()
+        finish_field()
+        records[#records + 1] = fields
+        fields = {}
+        started = false
     end
 
-    file:write("badge_id,name,door1,door2,door3,door4,door5,door6,door7,door8\n")
-    file:close()
+    while i <= #text do
+        local c = text:sub(i, i)
 
-    log("Access database created")
+        if quoted then
+            if c == '"' then
+                if text:sub(i + 1, i + 1) == '"' then
+                    chars[#chars + 1] = '"'
+                    i = i + 1
+                else
+                    quoted = false
+                    after_quote = true
+                end
+            else
+                chars[#chars + 1] = c
+            end
+        elseif c == ',' then
+            finish_field()
+            started = true
+        elseif c == '\r' or c == '\n' then
+            finish_record()
 
-    return true
+            if c == '\r'
+                and text:sub(i + 1, i + 1) == '\n' then
+                i = i + 1
+            end
+        elseif after_quote then
+            return nil, "Unexpected character after closing quote"
+        elseif c == '"' and #chars == 0 and #fields == 0 then
+            quoted = true
+            started = true
+        else
+            chars[#chars + 1] = c
+            started = true
+        end
+
+        i = i + 1
+    end
+
+    if quoted then
+        return nil, "Unterminated quoted CSV field"
+    end
+
+    if started or #fields > 0 then
+        finish_record()
+    end
+
+    return records
 end
 
 local function load_access_database()
-    local database = {}
-
-    local file = io.open(DATABASE_FILE, "r")
+    local file, open_error = io.open(DATABASE_FILE, "r")
 
     if not file then
-        log("Could not open access database")
+        log(
+            "Could not open access database: "
+            .. tostring(open_error)
+        )
         return nil
     end
 
-    local first_line = true
+    local ok, text, read_error = pcall(file.read, file, "*a")
+    local close_ok, closed, close_error = pcall(file.close, file)
 
-    for line in file:lines() do
-        if first_line then
-            first_line = false
-        else
-            local fields = split_csv_line(line)
-
-            local badge_id = fields[1]
-
-            database[badge_id] = {
-                name = fields[2],
-                door1 = fields[3],
-                door2 = fields[4],
-                door3 = fields[5],
-                door4 = fields[6],
-                door5 = fields[7],
-                door6 = fields[8],
-                door7 = fields[9],
-                door8 = fields[10]
-            }
-        end
+    if not ok or not text then
+        log(
+            "Could not read access database: "
+            .. tostring(ok and read_error or text)
+        )
+        return nil
     end
 
-    file:close()
+    if not close_ok or not closed then
+        log(
+            "Could not close access database: "
+            .. tostring(close_ok and close_error or closed)
+        )
+        return nil
+    end
+
+    local records, parse_error = parse_csv_records(text)
+
+    if not records then
+        log(
+            "Could not parse access database: "
+            .. tostring(parse_error)
+        )
+        return nil
+    end
+
+    local database = {}
+
+    for index = 2, #records do
+        local fields = records[index]
+
+        if #fields ~= 10 then
+            log(
+                "Could not parse access database: "
+                .. "invalid field count at record "
+                .. index
+            )
+            return nil
+        end
+
+        database[fields[1]] = {
+            name = fields[2],
+            door1 = fields[3],
+            door2 = fields[4],
+            door3 = fields[5],
+            door4 = fields[6],
+            door5 = fields[7],
+            door6 = fields[8],
+            door7 = fields[9],
+            door8 = fields[10]
+        }
+    end
 
     return database
 end
@@ -970,8 +1288,7 @@ local function save_access_database(database)
 
     table.sort(badge_ids)
 
-    -- For now, names containing commas or line breaks are rejected
-    -- because the current CSV parser is intentionally simple.
+    -- Preserve the existing name validation.
     for _, badge_id in ipairs(badge_ids) do
         local badge = database[badge_id]
         local name = tostring(badge.name or "")
@@ -986,50 +1303,149 @@ local function save_access_database(database)
         end
     end
 
-    local file = io.open(temp_file_name, "w")
+    local file, open_error = io.open(temp_file_name, "w")
 
     if not file then
-        log("Could not open temporary access database for writing")
+        log(
+            "Could not open temporary access database for writing: "
+            .. tostring(open_error)
+        )
+
         return false
     end
 
-    file:write(
-        "badge_id,name,door1,door2,door3,door4,door5,door6,door7,door8\n"
-    )
+    local write_ok, write_error = pcall(function()
+        local function write_checked(text)
+            local written, err = file:write(text)
 
-    for _, badge_id in ipairs(badge_ids) do
-        local badge = database[badge_id]
+            if not written then
+                error(
+                    "Could not write temporary access database: "
+                    .. tostring(err),
+                    0
+                )
+            end
+        end
 
-        file:write(
-            badge_id .. ","
-            .. tostring(badge.name or "") .. ","
-            .. tostring(badge.door1 or "0") .. ","
-            .. tostring(badge.door2 or "0") .. ","
-            .. tostring(badge.door3 or "0") .. ","
-            .. tostring(badge.door4 or "0") .. ","
-            .. tostring(badge.door5 or "0") .. ","
-            .. tostring(badge.door6 or "0") .. ","
-            .. tostring(badge.door7 or "0") .. ","
-            .. tostring(badge.door8 or "0") .. "\n"
+        write_checked(
+            "badge_id,name,door1,door2,door3,door4,door5,door6,door7,door8\n"
         )
+
+        for _, badge_id in ipairs(badge_ids) do
+            local badge = database[badge_id]
+
+            write_checked(
+                encode_csv_field(badge_id) .. ","
+                .. tostring(badge.name or "") .. ","
+                .. tostring(badge.door1 or "0") .. ","
+                .. tostring(badge.door2 or "0") .. ","
+                .. tostring(badge.door3 or "0") .. ","
+                .. tostring(badge.door4 or "0") .. ","
+                .. tostring(badge.door5 or "0") .. ","
+                .. tostring(badge.door6 or "0") .. ","
+                .. tostring(badge.door7 or "0") .. ","
+                .. tostring(badge.door8 or "0") .. "\n"
+            )
+        end
+
+        local closed, close_error = file:close()
+        file = nil
+
+        if not closed then
+            error(
+                "Could not close temporary access database: "
+                .. tostring(close_error),
+                0
+            )
+        end
+    end)
+
+    if not write_ok then
+        -- Close the file if writing failed before the normal close.
+        if file then
+            pcall(function()
+                file:close()
+            end)
+        end
+
+        os.remove(temp_file_name)
+
+        log(
+            "Could not save access database: "
+            .. tostring(write_error)
+        )
+
+        return false
     end
 
-    file:close()
-
-    local success, error_message =
+    -- Replace the original only after successful writing and closing.
+    local replaced, replace_error =
         os.rename(temp_file_name, DATABASE_FILE)
 
-    if not success then
+    if not replaced then
         os.remove(temp_file_name)
 
         log(
             "Could not replace access database: "
-            .. tostring(error_message)
+            .. tostring(replace_error)
         )
 
         return false
     end
 
+    return true
+end
+
+local function ensure_access_database()
+    local info, stat_error = uv.fs_stat(DATABASE_FILE)
+
+    if info then
+        -- The path exists: do not replace it if reading fails.
+        local file, open_error = io.open(DATABASE_FILE, "r")
+
+        if not file then
+            log(
+                "Could not open existing access database: "
+                .. tostring(open_error)
+            )
+
+            return false
+        end
+
+        local closed, close_error = file:close()
+
+        if not closed then
+            log(
+                "Could not close existing access database: "
+                .. tostring(close_error)
+            )
+
+            return false
+        end
+
+        return true
+    end
+
+    -- Create a new database only when the path does not exist.
+    if type(stat_error) ~= "string"
+        or not stat_error:match("^ENOENT:") then
+        log(
+            "Could not inspect access database: "
+            .. tostring(stat_error)
+        )
+
+        return false
+    end
+
+    os.execute("mkdir -p /mnt/data/access_control")
+
+    -- Reuse the checked temporary-file save procedure.
+    if not save_access_database({}) then
+        log("Could not create access database")
+        return false
+    end
+
+    log("Access database created")
     return true
 end
 
@@ -1122,15 +1538,17 @@ end
 local database = nil
 
 if CONFIG.role == "master" then
-    ensure_access_database()
+    if not ensure_access_database() then
+        error("Startup failed: could not initialize access database")
+    end
 
     database = load_access_database()
 
-    if database then
-        log("Access database loaded successfully")
-    else
-        log("Failed to load access database")
+    if not database then
+        error("Startup failed: could not load access database")
     end
+
+    log("Access database loaded successfully")
 end
 
 local function start_authorization_server()
@@ -1233,7 +1651,7 @@ local function handle_authorization_client(client)
         local ok, decoded =
             pcall(cjson.decode, body)
 
-        if ok then
+        if ok and type(decoded) == "table" then
             request_data = decoded
         end
     end
@@ -1281,7 +1699,11 @@ local function handle_authorization_client(client)
 
         local badges = get_badges_list(database)
 
-        response_body = cjson.encode(badges)
+        if #badges == 0 then
+            response_body = "[]"
+        else
+            response_body = cjson.encode(badges)
+        end
     elseif method == "GET"
         and path == "/api/v1/log" then
         status = "200 OK"
@@ -1492,7 +1914,22 @@ local function handle_authorization_client(client)
                 authorization_source = tostring(authorization_source)
             end
 
-            local authorization_reader = tonumber(request_data.reader)
+            local authorization_reader = nil
+            local invalid_reader = false
+
+            if request_data.reader ~= nil then
+                if type(request_data.reader) ~= "number" then
+                    invalid_reader = true
+                else
+                    authorization_reader = request_data.reader
+
+                    if authorization_reader % 1 ~= 0
+                        or (authorization_reader ~= 1
+                            and authorization_reader ~= 2) then
+                        invalid_reader = true
+                    end
+                end
+            end
 
             -- Backward compatibility with the old format:
             -- { door = X, state = "open"/"closed" }
@@ -1510,11 +1947,20 @@ local function handle_authorization_client(client)
                 or event_type == "door_forced_open"
                 or event_type == "door_held_open"
 
-            if not event_door or event_door < 1 then
+            if not event_door
+                or event_door % 1 ~= 0
+                or event_door < 1
+                or event_door > 8 then
                 status = "400 Bad Request"
 
                 response_body = cjson.encode({
                     error = "invalid door"
+                })
+            elseif invalid_reader then
+                status = "400 Bad Request"
+
+                response_body = cjson.encode({
+                    error = "invalid reader"
                 })
             elseif not valid_event_type then
                 status = "400 Bad Request"
@@ -1581,6 +2027,30 @@ local function handle_authorization_client(client)
 
             response_body = cjson.encode({
                 error = "missing required fields"
+            })
+        elseif type(badge_id) ~= "string"
+            or badge_id == "" then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "invalid badge id"
+            })
+        elseif type(door) ~= "number"
+            or door % 1 ~= 0
+            or door < 1
+            or door > 8 then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "invalid door"
+            })
+        elseif type(reader) ~= "number"
+            or reader % 1 ~= 0
+            or (reader ~= 1 and reader ~= 2) then
+            status = "400 Bad Request"
+
+            response_body = cjson.encode({
+                error = "invalid reader"
             })
         else
             status = "200 OK"
@@ -1735,15 +2205,22 @@ local function process(buf, reader)
     if CONFIG.role == "slave" then
         local door = CONFIG.door_number
 
-        local authorized = request_authorization(badge_id, door, reader)
-
-        if authorized then
-            log("Access: ALLOW")
-            start_authorization_window("reader" .. tostring(reader))
-            open_access()
-        else
-            log("Access: DENY")
-        end
+        request_authorization(
+            badge_id,
+            door,
+            reader,
+            function(authorized)
+                if authorized then
+                    log("Access: ALLOW")
+                    start_authorization_window(
+                        "reader" .. tostring(reader)
+                    )
+                    open_access()
+                else
+                    log("Access: DENY")
+                end
+            end
+        )
     elseif CONFIG.role == "master" then
         local door = CONFIG.door_number
 
@@ -1922,6 +2399,32 @@ end
 -- ------------------------------------------------------------------
 
 local function main()
+    if CONFIG.role == "slave" then
+        if not deactivate_door_relay(true) then
+            error("Startup failed: could not deactivate door relay")
+        end
+
+        local alarm_relay, err = io.open(RELAY2_VALUE, "r")
+
+        if not alarm_relay then
+            error("Startup failed: could not read alarm relay: "
+                .. tostring(err))
+        end
+
+        local alarm_value = alarm_relay:read("*l")
+        alarm_relay:close()
+
+        if alarm_value ~= "0" and alarm_value ~= "1" then
+            error("Startup failed: invalid alarm relay state")
+        end
+
+        ALARM_ACTIVE = alarm_value == "1"
+
+        if ALARM_ACTIVE then
+            log("Alarm relay active at startup")
+        end
+    end
+
     local wiegand_readers = {}
 
     log("Configured role: " .. tostring(CONFIG.role) .. ", door: " .. tostring(CONFIG.door_number))
@@ -2106,6 +2609,13 @@ local function main()
                 CURRENT_DOOR_CONTACT_STATE = current_state
 
                 if current_state == "closed" then
+                    if ALARM_ACTIVE then
+                        if set_alarm_relay(false, false) then
+                            ALARM_ACTIVE = false
+                            log("Alarm reset: door closed at startup")
+                        end
+                    end
+
                     DOOR_STATE = "CLOSED_SECURE"
                 elseif CONFIG.door_mode == "single_sided"
                     and not CONFIG.request_to_exit_enabled then
@@ -2120,6 +2630,10 @@ local function main()
                     .. " | door state: "
                     .. DOOR_STATE
                 )
+
+                if current_state == "open" then
+                    start_door_open_timer()
+                end
 
                 return
             end
