@@ -17,6 +17,9 @@ local TLS_MASTER_CERT_SHA256 =
 "9c0f741aa9172f2183af57d118c719fe9c6a31d5f97c0270265289bd5d3a9371"
 
 local HTTPS_API_PORT = 8443
+local MAX_HTTP_BODY_BYTES = 64 * 1024
+local MAX_HTTP_LINE_BYTES = 4 * 1024
+local MAX_HTTP_HEADER_BYTES = 16 * 1024
 
 local DEFAULT_CONFIG = {
     role = "slave",
@@ -90,6 +93,7 @@ local DOOR_STATE = "UNKNOWN"
 local CURRENT_DOOR_CONTACT_STATE = "unknown"
 local DOOR_OPEN_TIMER = uv.new_timer()
 local ALARM_ACTIVE = false
+local ALARM_RETRY_TIMER = uv.new_timer()
 
 local PENDING_AUTH = {
     reader1 = false,
@@ -333,16 +337,63 @@ local function extract_bits(data)
     local value = 0
 
     for i = 1, #data do
-        value = (value << 8) | data[i]
+        value = value * 256 + data[i]
     end
 
     return value
 end
 
-local function extract_card_number(data)
+local function extract_card_number(data, bit_count)
+    local payload_bits
+
+    if bit_count == 26 then
+        payload_bits = 24
+    elseif bit_count == 34 then
+        payload_bits = 32
+    else
+        return nil, "unsupported Wiegand format: "
+            .. tostring(bit_count) .. " bits"
+    end
+
     local raw_value = extract_bits(data)
-    local shifted_value = raw_value >> 1
-    local card_number = shifted_value & 0xFFFFFF
+
+    if raw_value >= 2 ^ bit_count then
+        return nil, "Wiegand frame contains unexpected high bits"
+    end
+
+    -- Each group includes half the payload and its parity bit.
+    local group_bits = math.floor(payload_bits / 2) + 1
+    local group_base = 2 ^ group_bits
+
+    local upper_group = math.floor(raw_value / group_base)
+    local lower_group = raw_value % group_base
+
+    local upper_parity = 0
+    local lower_parity = 0
+
+    for i = 1, group_bits do
+        upper_parity = (upper_parity + upper_group % 2) % 2
+        lower_parity = (lower_parity + lower_group % 2) % 2
+
+        upper_group = math.floor(upper_group / 2)
+        lower_group = math.floor(lower_group / 2)
+    end
+
+    if upper_parity ~= 0 then
+        return nil, "invalid Wiegand even parity"
+    end
+
+    if lower_parity ~= 1 then
+        return nil, "invalid Wiegand odd parity"
+    end
+
+    -- Remove both parity positions, preserving the full payload.
+    local card_number =
+        math.floor(raw_value / 2) % (2 ^ payload_bits)
+
+    if card_number > 0xFFFFFF then
+        return nil, "34-bit identifier exceeds supported 24-bit range"
+    end
 
     return card_number
 end
@@ -481,6 +532,12 @@ local function deactivate_door_relay(force)
 
         DOOR_RELAY_ACTIVE = false
         log("Relay deactivated")
+
+        if DOOR_STATE == "CLOSED_RELAY_ERROR"
+            and CURRENT_DOOR_CONTACT_STATE == "closed" then
+            DOOR_STATE = "CLOSED_SECURE"
+            log("Door state: CLOSED_SECURE - relay shutdown recovered")
+        end
     end)
 
     -- Also attempt cleanup if an operation raised an exception.
@@ -492,9 +549,32 @@ local function deactivate_door_relay(force)
 
     if not success then
         log("Relay control error: " .. tostring(error_message))
+
+        -- Until shutdown succeeds, consider the relay possibly active.
+        DOOR_RELAY_ACTIVE = true
+
+        if CURRENT_DOOR_CONTACT_STATE == "closed"
+            and DOOR_STATE ~= "CLOSED_RELAY_ERROR" then
+            DOOR_STATE = "CLOSED_RELAY_ERROR"
+            log("Door state: CLOSED_RELAY_ERROR - shutdown pending")
+        end
+
+        local scheduled, schedule_error =
+            RELAY_TIMER:start(1000, 0, function()
+                deactivate_door_relay(true)
+            end)
+
+        if not scheduled then
+            log(
+                "Could not schedule relay shutdown retry: "
+                .. tostring(schedule_error)
+            )
+        end
+
         return false
     end
 
+    RELAY_TIMER:stop()
     return true
 end
 
@@ -652,9 +732,31 @@ local function set_alarm_relay(active, simulation)
 
     if not success then
         log("Alarm relay error: " .. tostring(error_message))
+
+        if active then
+            ALARM_RETRY_TIMER:stop()
+        else
+            ALARM_ACTIVE = true
+
+            local scheduled, schedule_error =
+                ALARM_RETRY_TIMER:start(1000, 0, function()
+                    if CURRENT_DOOR_CONTACT_STATE == "closed" then
+                        set_alarm_relay(false, false)
+                    end
+                end)
+
+            if not scheduled then
+                log(
+                    "Could not schedule alarm reset retry: "
+                    .. tostring(schedule_error)
+                )
+            end
+        end
+
         return false
     end
 
+    ALARM_RETRY_TIMER:stop()
     return true
 end
 
@@ -897,6 +999,8 @@ end
 
 
 -- Keep authorization requests in their reading order.
+local MAX_AUTHORIZATION_QUEUE = 20
+local AUTHORIZATION_MAX_AGE_MS = 5000
 local authorization_queue = {}
 local authorization_worker = nil
 local start_next_authorization
@@ -909,6 +1013,12 @@ start_next_authorization = function()
     local job = table.remove(authorization_queue, 1)
 
     local function finish(authorized, tls_verified, message)
+        if authorized == true
+            and uv.now() - job.requested_at >= AUTHORIZATION_MAX_AGE_MS then
+            authorized = false
+            log("Authorization expired: late response rejected")
+        end
+
         if tls_verified then
             log("TLS master certificate verified")
         end
@@ -931,6 +1041,15 @@ start_next_authorization = function()
 
         authorization_worker = nil
         start_next_authorization()
+    end
+
+    if uv.now() - job.requested_at >= AUTHORIZATION_MAX_AGE_MS then
+        finish(
+            false,
+            false,
+            "Authorization expired while waiting in queue"
+        )
+        return
     end
 
     local created, worker_or_error = pcall(
@@ -974,6 +1093,8 @@ local function request_authorization(
     reader,
     callback
 )
+    local requested_at = uv.now()
+
     local encoded_ok, settings_json = pcall(
         cjson.encode,
         {
@@ -997,9 +1118,25 @@ local function request_authorization(
         return
     end
 
+    if #authorization_queue >= MAX_AUTHORIZATION_QUEUE then
+        log("Authorization queue full: request rejected")
+
+        local callback_ok, callback_error = pcall(callback, false)
+
+        if not callback_ok then
+            log(
+                "Authorization callback failed: "
+                .. tostring(callback_error)
+            )
+        end
+
+        return
+    end
+
     table.insert(authorization_queue, {
         settings_json = settings_json,
-        callback = callback
+        callback = callback,
+        requested_at = requested_at
     })
 
     start_next_authorization()
@@ -1604,22 +1741,103 @@ local function start_https_authorization_server()
     return server, tls_context
 end
 
-local function handle_authorization_client(client)
-    client:settimeout(5)
+local function receive_authorization_data(client, pattern)
+    local partial = ""
 
-    local request_line = client:receive("*l")
+    while true do
+        local data, receive_error, received =
+            client:receive(pattern, partial)
+
+        if data then
+            if pattern == "*l" and #data > MAX_HTTP_LINE_BYTES then
+                error("HTTP line exceeds size limit")
+            end
+
+            return data
+        end
+
+        if receive_error == "timeout"
+            or receive_error == "wantread"
+            or receive_error == "wantwrite" then
+            partial = received or partial
+
+            if pattern == "*l" and #partial > MAX_HTTP_LINE_BYTES then
+                error("Partial HTTP line exceeds size limit")
+            end
+
+            local next_event = "r"
+
+            if receive_error == "wantwrite" then
+                next_event = "w"
+            end
+
+            coroutine.yield(next_event)
+        else
+            return nil, receive_error
+        end
+    end
+end
+
+local function send_authorization_data(client, data)
+    local next_byte = 1
+
+    while next_byte <= #data do
+        local sent, send_error, last_sent =
+            client:send(data, next_byte)
+
+        if sent then
+            next_byte = sent + 1
+        elseif send_error == "timeout"
+            or send_error == "wantread"
+            or send_error == "wantwrite" then
+            if last_sent then
+                next_byte = last_sent + 1
+            end
+
+            if next_byte <= #data then
+                local next_event = "w"
+
+                if send_error == "wantread" then
+                    next_event = "r"
+                end
+
+                coroutine.yield(next_event)
+            end
+        else
+            error(
+                "HTTP response send failed: "
+                .. tostring(send_error)
+            )
+        end
+    end
+
+    return true
+end
+
+local function handle_authorization_client(client)
+    local request_line = receive_authorization_data(client, "*l")
 
     if not request_line then
-        client:close()
         return
     end
 
     local headers = {}
+    local header_bytes = 0
 
     while true do
-        local line = client:receive("*l")
+        local line = receive_authorization_data(client, "*l")
 
-        if not line or line == "" then
+        if not line then
+            return
+        end
+
+        header_bytes = header_bytes + #line + 2
+
+        if header_bytes > MAX_HTTP_HEADER_BYTES then
+            error("HTTP headers exceed total size limit")
+        end
+
+        if line == "" then
             break
         end
 
@@ -1636,13 +1854,68 @@ local function handle_authorization_client(client)
 
     local api_key = headers["x-api-key"]
 
-    local content_length =
-        tonumber(headers["content-length"]) or 0
+    local content_length = 0
+    local length_header = headers["content-length"]
+
+    if length_header then
+        -- Remove espaços nas extremidades do valor.
+        length_header = length_header:match("^%s*(.-)%s*$")
+
+        -- Content-Length deve conter apenas dígitos decimais.
+        local parsed_length = nil
+
+        if length_header:match("^%d+$") then
+            parsed_length = tonumber(length_header)
+        end
+
+        if not parsed_length
+            or parsed_length == math.huge
+            or parsed_length % 1 ~= 0 then
+            local error_body =
+            '{"error":"invalid content-length"}'
+
+            local error_response =
+                "HTTP/1.1 400 Bad Request\r\n" ..
+                "Content-Type: application/json\r\n" ..
+                "Content-Length: " .. #error_body .. "\r\n" ..
+                "Connection: close\r\n" ..
+                "\r\n" ..
+                error_body
+
+            send_authorization_data(client, error_response)
+            return
+        end
+
+        content_length = parsed_length
+    end
+
+    if content_length > MAX_HTTP_BODY_BYTES then
+        local error_body =
+        '{"error":"request body too large"}'
+
+        local error_response =
+            "HTTP/1.1 413 Payload Too Large\r\n" ..
+            "Content-Type: application/json\r\n" ..
+            "Content-Length: " .. #error_body .. "\r\n" ..
+            "Connection: close\r\n" ..
+            "\r\n" ..
+            error_body
+
+        send_authorization_data(client, error_response)
+        return
+    end
 
     local body = ""
 
     if content_length > 0 then
-        body = client:receive(content_length) or ""
+        local received_body =
+            receive_authorization_data(client, content_length)
+
+        if not received_body then
+            return
+        end
+
+        body = received_body
     end
 
     local request_data = nil
@@ -1685,13 +1958,27 @@ local function handle_authorization_client(client)
                 error = "could not open access database"
             })
         else
-            response_body = file:read("*a")
+            local csv_content, read_error = file:read("*a")
             file:close()
 
-            status = "200 OK"
-            response_content_type = "text/csv"
-            response_disposition =
-            'Content-Disposition: attachment; filename="access.csv"\r\n'
+            if csv_content == nil then
+                status = "500 Internal Server Error"
+
+                response_body = cjson.encode({
+                    error = "could not read access database"
+                })
+
+                log(
+                    "Access database download failed: "
+                    .. tostring(read_error)
+                )
+            else
+                response_body = csv_content
+                status = "200 OK"
+                response_content_type = "text/csv"
+                response_disposition =
+                'Content-Disposition: attachment; filename="access.csv"\r\n'
+            end
         end
     elseif method == "GET"
         and path == "/api/v1/badges" then
@@ -2140,9 +2427,134 @@ local function handle_authorization_client(client)
         "\r\n" ..
         response_body
 
-    client:send(response)
-    client:close()
+    send_authorization_data(client, response)
 end
+local function start_authorization_client(client, tls_context)
+    local poller, poll_error = uv.new_poll(client:getfd())
+
+    if not poller then
+        log("Could not monitor HTTP client: " .. tostring(poll_error))
+        client:close()
+        return
+    end
+
+    local timer, timer_error = uv.new_timer()
+
+    if not timer then
+        log("Could not create HTTP timer: " .. tostring(timer_error))
+        poller:close()
+        client:close()
+        return
+    end
+
+    local closed = false
+
+    local function close_connection(reason)
+        if closed then
+            return
+        end
+
+        closed = true
+
+        poller:stop()
+        poller:close()
+        timer:stop()
+        timer:close()
+        client:close()
+
+        if reason then
+            log("HTTP connection closed: " .. tostring(reason))
+        end
+    end
+
+    local worker = coroutine.create(function()
+        assert(client:settimeout(0))
+
+        if tls_context then
+            local tls_client, wrap_error =
+                ssl.wrap(client, tls_context)
+
+            if not tls_client then
+                error("TLS wrap failed: " .. tostring(wrap_error))
+            end
+
+            client = tls_client
+            assert(client:settimeout(0))
+
+            while true do
+                local handshake_ok, handshake_error =
+                    client:dohandshake()
+
+                if handshake_ok then
+                    break
+                end
+
+                if handshake_error == "wantread" then
+                    coroutine.yield("r")
+                elseif handshake_error == "wantwrite" then
+                    coroutine.yield("w")
+                elseif handshake_error == "timeout" then
+                    local next_event = "r"
+
+                    if client:want() == "write" then
+                        next_event = "w"
+                    end
+
+                    coroutine.yield(next_event)
+                else
+                    error(
+                        "TLS handshake failed: "
+                        .. tostring(handshake_error)
+                    )
+                end
+            end
+        end
+
+        handle_authorization_client(client)
+    end)
+
+    local resume_connection
+
+    resume_connection = function(poll_failure)
+        if closed then
+            return
+        end
+
+        if poll_failure then
+            close_connection(poll_failure)
+            return
+        end
+
+        local ok, next_event = coroutine.resume(worker)
+
+        if not ok then
+            close_connection(next_event)
+        elseif coroutine.status(worker) == "dead" then
+            close_connection()
+        elseif next_event == "r" or next_event == "w" then
+            local started, start_error =
+                poller:start(next_event, resume_connection)
+
+            if not started then
+                close_connection(start_error)
+            end
+        else
+            close_connection("invalid coroutine event")
+        end
+    end
+
+    local started, start_error = timer:start(5000, 0, function()
+        close_connection("request deadline exceeded")
+    end)
+
+    if not started then
+        close_connection(start_error)
+        return
+    end
+
+    resume_connection()
+end
+
 -- ------------------------------------------------------------------
 -- FRAME PROCESSING
 -- ------------------------------------------------------------------
@@ -2196,7 +2608,16 @@ local function process(buf, reader)
         return
     end
 
-    local card_number = extract_card_number(data)
+    local card_number, decode_error =
+        extract_card_number(data, bit_count)
+
+    if card_number == nil then
+        log(
+            "Reader " .. tostring(reader)
+            .. " - frame rejected: " .. tostring(decode_error)
+        )
+        return
+    end
 
     local badge_id = string.format("%010d", card_number)
 
@@ -2399,7 +2820,14 @@ end
 -- ------------------------------------------------------------------
 
 local function main()
-    if CONFIG.role == "slave" then
+    local controls_local_door =
+        CONFIG.role == "slave"
+        or CONFIG.reader1_enabled
+        or CONFIG.reader2_enabled
+        or CONFIG.door_contact_enabled
+        or CONFIG.request_to_exit_enabled
+
+    if controls_local_door then
         if not deactivate_door_relay(true) then
             error("Startup failed: could not deactivate door relay")
         end
@@ -2424,6 +2852,7 @@ local function main()
             log("Alarm relay active at startup")
         end
     end
+
 
     local wiegand_readers = {}
 
@@ -2475,7 +2904,7 @@ local function main()
                         authorization_server:accept()
 
                     if client then
-                        handle_authorization_client(client)
+                        start_authorization_client(client)
                     end
                 end
             end
@@ -2508,42 +2937,9 @@ local function main()
                         https_authorization_server:accept()
 
                     if client then
-                        client:settimeout(5)
-
-                        local tls_client, wrap_error =
-                            ssl.wrap(
-                                client,
-                                https_tls_context
-                            )
-
-                        if not tls_client then
-                            log(
-                                "TLS wrap failed: "
-                                .. tostring(wrap_error)
-                            )
-
-                            client:close()
-                            return
-                        end
-
-                        tls_client:settimeout(5)
-
-                        local handshake_ok,
-                        handshake_error =
-                            tls_client:dohandshake()
-
-                        if not handshake_ok then
-                            log(
-                                "TLS handshake failed: "
-                                .. tostring(handshake_error)
-                            )
-
-                            tls_client:close()
-                            return
-                        end
-
-                        handle_authorization_client(
-                            tls_client
+                        start_authorization_client(
+                            client,
+                            https_tls_context
                         )
                     end
                 end
@@ -2724,9 +3120,13 @@ local function main()
 
                 clear_pending_authorizations()
 
-                DOOR_STATE = "CLOSED_SECURE"
-
-                log("Door state: CLOSED_SECURE")
+                if DOOR_RELAY_ACTIVE then
+                    DOOR_STATE = "CLOSED_RELAY_ERROR"
+                    log("Door state: CLOSED_RELAY_ERROR - shutdown pending")
+                else
+                    DOOR_STATE = "CLOSED_SECURE"
+                    log("Door state: CLOSED_SECURE")
+                end
             end
 
             local event_type =
@@ -2838,6 +3238,7 @@ local function main()
                 log("Request-to-exit pressed")
 
                 start_authorization_window("rex")
+                open_access()
             else
                 log("Request-to-exit released")
             end
