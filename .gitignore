@@ -13,3 +13,12 @@ Desktop.ini
 
 # VS Code local settings
 .vscode/
+
+*.key
+access_control_tls/
+# Evidencias locais dos testes
+evidencias_testes/
+
+# Base de dados e certificado locais
+/access.csv
+/ca.crt

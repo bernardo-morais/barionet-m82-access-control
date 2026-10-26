@@ -26,7 +26,8 @@ local DEFAULT_CONFIG = {
     door_number = 3,
     master_address = "192.168.1.100",
     master_port = 8080,
-    api_key = "example-secret-key",
+    admin_web_origin = "",
+    api_key = "",
     use_https = false,
     reader1_enabled = true,
     reader2_enabled = true,
@@ -475,7 +476,8 @@ local function start_authorization_window(source)
         -- nenhuma outra autorização válida.
         if not has_pending_authorization()
             and DOOR_STATE == "AUTHORIZED" then
-            if CURRENT_DOOR_CONTACT_STATE == "closed" then
+            if not CONFIG.door_contact_enabled
+                or CURRENT_DOOR_CONTACT_STATE == "closed" then
                 DOOR_STATE = "CLOSED_SECURE"
                 log("Door state: CLOSED_SECURE - authorization expired")
             else
@@ -1688,6 +1690,189 @@ if CONFIG.role == "master" then
     log("Access database loaded successfully")
 end
 
+-- ------------------------------------------------------------------
+-- PRIVATE ADMINISTRATIVE SOCKET
+-- ------------------------------------------------------------------
+
+local ADMIN_SOCKET_DIRECTORY = "/var/run/access_control_admin"
+local ADMIN_SOCKET_PATH = ADMIN_SOCKET_DIRECTORY .. "/admin.sock"
+
+local function start_admin_server()
+    if type(CONFIG.admin_web_origin) ~= "string"
+        or CONFIG.admin_web_origin == "" then
+        return nil, "administrative origin not configured"
+    end
+
+    local unix_available, unix = pcall(require, "socket.unix")
+
+    if not unix_available
+        or type(unix) ~= "table"
+        or type(unix.stream) ~= "function" then
+        return nil, "socket.unix.stream unavailable"
+    end
+
+    local required_functions = {
+        "fs_stat",
+        "fs_lstat",
+        "fs_mkdir",
+        "fs_chmod",
+        "fs_unlink"
+    }
+
+    for _, name in ipairs(required_functions) do
+        if type(uv[name]) ~= "function" then
+            return nil, "required luv function unavailable: " .. name
+        end
+    end
+
+    local parent, parent_error = uv.fs_stat("/var/run")
+
+    if not parent then
+        return nil, parent_error
+    end
+
+    if parent.type ~= "directory"
+        or parent.uid ~= 0
+        or (parent.mode % 32) >= 16
+        or (parent.mode % 4) >= 2 then
+        return nil, "unsafe administrative socket parent directory"
+    end
+
+    local directory, directory_error =
+        uv.fs_lstat(ADMIN_SOCKET_DIRECTORY)
+
+    if not directory then
+        if type(directory_error) ~= "string"
+            or not directory_error:match("^ENOENT:") then
+            return nil, directory_error
+        end
+
+        local created, create_error =
+            uv.fs_mkdir(ADMIN_SOCKET_DIRECTORY, tonumber("700", 8))
+
+        if not created then
+            return nil, create_error
+        end
+
+        directory, directory_error =
+            uv.fs_lstat(ADMIN_SOCKET_DIRECTORY)
+
+        if not directory then
+            return nil, directory_error
+        end
+    end
+
+    if directory.type ~= "directory"
+        or directory.uid ~= 0
+        or (directory.mode % 512) ~= tonumber("700", 8) then
+        return nil, "administrative socket directory must be root-owned 0700"
+    end
+
+    local existing, existing_error =
+        uv.fs_lstat(ADMIN_SOCKET_PATH)
+
+    if existing then
+        if existing.type ~= "socket" or existing.uid ~= 0 then
+            return nil, "unexpected object at administrative socket path"
+        end
+
+        local probe, probe_error = unix.stream()
+
+        if not probe then
+            return nil, probe_error
+        end
+
+        local timeout_ok, timeout_error = probe:settimeout(0)
+
+        if not timeout_ok then
+            probe:close()
+            return nil, timeout_error
+        end
+
+        local connected, connect_error =
+            probe:connect(ADMIN_SOCKET_PATH)
+
+        probe:close()
+
+        -- Never remove a socket that accepts connections.
+        -- Unknown errors also prevent automatic removal.
+        if connected or connect_error ~= "connection refused" then
+            return nil, "existing administrative socket is active or unverified"
+        end
+
+        local current = uv.fs_lstat(ADMIN_SOCKET_PATH)
+
+        if not current
+            or current.type ~= "socket"
+            or current.uid ~= 0
+            or current.dev ~= existing.dev
+            or current.ino ~= existing.ino then
+            return nil, "administrative socket changed during inspection"
+        end
+
+        local removed, remove_error = uv.fs_unlink(ADMIN_SOCKET_PATH)
+
+        if not removed then
+            return nil, remove_error
+        end
+    elseif type(existing_error) ~= "string"
+        or not existing_error:match("^ENOENT:") then
+        return nil, existing_error
+    end
+
+    local server, server_error = unix.stream()
+
+    if not server then
+        return nil, server_error
+    end
+
+    local function fail(reason)
+        server:close()
+        return nil, reason
+    end
+
+    local timeout_ok, timeout_error = server:settimeout(0)
+
+    if not timeout_ok then
+        return fail(timeout_error)
+    end
+
+    local bound, bind_error = server:bind(ADMIN_SOCKET_PATH)
+
+    if not bound then
+        return fail(bind_error)
+    end
+
+    local secured, secure_error =
+        uv.fs_chmod(ADMIN_SOCKET_PATH, tonumber("600", 8))
+
+    if not secured then
+        return fail(secure_error)
+    end
+
+    local socket_info, socket_info_error =
+        uv.fs_lstat(ADMIN_SOCKET_PATH)
+
+    if not socket_info then
+        return fail(socket_info_error)
+    end
+
+    if socket_info.type ~= "socket"
+        or socket_info.uid ~= 0
+        or (socket_info.mode % 512) ~= tonumber("600", 8) then
+        return fail("administrative socket must be root-owned 0600")
+    end
+
+    local listening, listen_error = server:listen(8)
+
+    if not listening then
+        return fail(listen_error)
+    end
+
+    return server
+end
+
+
 local function start_authorization_server()
     local server, error_message =
         socket.bind("*", CONFIG.master_port)
@@ -1814,15 +1999,140 @@ local function send_authorization_data(client, data)
     return true
 end
 
-local function handle_authorization_client(client)
+-- ------------------------------------------------------------------
+-- ADMINISTRATIVE REQUEST VALIDATION
+-- ------------------------------------------------------------------
+
+local ADMIN_ALLOWED_ROUTES = {
+    ["/api/v1/badges"] = "GET",
+    ["/api/v1/badges/download"] = "GET",
+    ["/api/v1/log"] = "GET",
+    ["/api/v1/log/download"] = "GET",
+    ["/api/v1/badges/update"] = "POST",
+    ["/api/v1/badges/delete"] = "POST"
+}
+
+local function validate_admin_request(
+    method, path, headers, expected_origin
+)
+    if type(expected_origin) ~= "string"
+        or expected_origin == "" then
+        return false, "503 Service Unavailable",
+            "administrative origin not configured"
+    end
+
+    local scheme, authority =
+        expected_origin:match("^(https?)://([^/%s?#]+)$")
+
+    if not scheme or authority:find("@", 1, true) then
+        return false, "503 Service Unavailable",
+            "invalid administrative origin configuration"
+    end
+
+    local allowed_method = ADMIN_ALLOWED_ROUTES[path]
+
+    if not allowed_method then
+        return false, "404 Not Found", "not found"
+    end
+
+    if method ~= allowed_method then
+        return false, "405 Method Not Allowed",
+            "method not allowed"
+    end
+
+    local host = headers["host"]
+
+    if type(host) ~= "string"
+        or host:lower() ~= authority:lower() then
+        return false, "403 Forbidden", "request origin rejected"
+    end
+
+    -- The shared API key must not come from the browser.
+    if headers["x-api-key"] ~= nil then
+        return false, "400 Bad Request",
+            "api key not accepted on administrative interface"
+    end
+
+    local origin = headers["origin"]
+
+    -- GET requests may omit Origin.
+    -- When present, it must match the configured origin.
+    if origin ~= nil and origin ~= expected_origin then
+        return false, "403 Forbidden", "request origin rejected"
+    end
+
+    local fetch_site = headers["sec-fetch-site"]
+
+    if fetch_site ~= nil
+        and fetch_site ~= "same-origin"
+        and fetch_site ~= "none" then
+        return false, "403 Forbidden", "request origin rejected"
+    end
+
+    if method == "POST" then
+        if origin ~= expected_origin then
+            return false, "403 Forbidden", "request origin rejected"
+        end
+
+        if headers["x-access-control-ui"] ~= "1" then
+            return false, "403 Forbidden",
+                "administrative request header required"
+        end
+
+        local content_type = headers["content-type"]
+        local media_type = nil
+
+        if type(content_type) == "string" then
+            media_type =
+                content_type:lower():match("^%s*([^;%s]+)")
+        end
+
+        if media_type ~= "application/json" then
+            return false, "415 Unsupported Media Type",
+                "application/json required"
+        end
+    end
+
+    return true
+end
+
+
+local function handle_authorization_client(client, admin_origin)
     local request_line = receive_authorization_data(client, "*l")
 
     if not request_line then
         return
     end
 
+    local function reject_bad_headers()
+        local error_body = '{"error":"invalid request headers"}'
+
+        local error_response =
+            "HTTP/1.1 400 Bad Request\r\n" ..
+            "Content-Type: application/json\r\n" ..
+            "Cache-Control: no-store\r\n" ..
+            "Content-Length: " .. #error_body .. "\r\n" ..
+            "Connection: close\r\n" ..
+            "\r\n" ..
+            error_body
+
+        send_authorization_data(client, error_response)
+    end
+
     local headers = {}
     local header_bytes = 0
+
+    local single_value_headers = {
+        ["x-api-key"] = true,
+        ["content-length"] = true,
+        ["host"] = true,
+        ["content-type"] = true,
+        ["origin"] = true,
+        ["referer"] = true,
+        ["authorization"] = true,
+        ["x-access-control-ui"] = true,
+        ["sec-fetch-site"] = true
+    }
 
     while true do
         local line = receive_authorization_data(client, "*l")
@@ -1834,7 +2144,8 @@ local function handle_authorization_client(client)
         header_bytes = header_bytes + #line + 2
 
         if header_bytes > MAX_HTTP_HEADER_BYTES then
-            error("HTTP headers exceed total size limit")
+            reject_bad_headers()
+            return
         end
 
         if line == "" then
@@ -1842,17 +2153,104 @@ local function handle_authorization_client(client)
         end
 
         local name, value =
-            line:match("^([^:]+):%s*(.*)$")
+            line:match("^([^:%s]+):[ \t]*(.-)[ \t]*$")
 
-        if name and value then
-            headers[name:lower()] = value
+        if not name
+            or name:find("[^!#$%%&'*+%.%^_`|~%w%-]")
+            or value:find("[%z\1-\8\10-\31\127]") then
+            reject_bad_headers()
+            return
         end
+
+        name = name:lower()
+
+        if name == "transfer-encoding" then
+            reject_bad_headers()
+            return
+        end
+
+        if single_value_headers[name]
+            and headers[name] ~= nil then
+            reject_bad_headers()
+            return
+        end
+
+        headers[name] = value
     end
 
     local method, path, http_version =
         request_line:match("^(%S+)%s+(%S+)%s+(%S+)$")
 
     local api_key = headers["x-api-key"]
+
+    if admin_origin ~= nil then
+        local allowed, rejection_status, rejection_message =
+            validate_admin_request(
+                method,
+                path,
+                headers,
+                admin_origin
+            )
+
+        if not allowed then
+            local error_body = cjson.encode({
+                error = rejection_message
+            })
+
+            local allow_header = ""
+
+            if rejection_status == "405 Method Not Allowed" then
+                local allowed_method = ADMIN_ALLOWED_ROUTES[path]
+
+                if allowed_method then
+                    allow_header =
+                        "Allow: " .. allowed_method .. "\r\n"
+                end
+            end
+
+            local error_response =
+                "HTTP/1.1 " .. rejection_status .. "\r\n" ..
+                "Content-Type: application/json\r\n" ..
+                "Cache-Control: no-store\r\n" ..
+                allow_header ..
+                "Content-Length: " .. #error_body .. "\r\n" ..
+                "Connection: close\r\n" ..
+                "\r\n" ..
+                error_body
+
+            send_authorization_data(client, error_response)
+            return
+        end
+
+        -- Only the private administrative handler supplies this context.
+        -- The browser never receives or supplies the shared API key.
+        api_key = CONFIG.api_key
+    end
+
+    local configured_key_valid =
+        type(CONFIG.api_key) == "string"
+        and CONFIG.api_key:match("%S") ~= nil
+        and CONFIG.api_key ~= "example-secret-key"
+
+    if not configured_key_valid
+        or type(api_key) ~= "string"
+        or api_key ~= CONFIG.api_key then
+        local error_body =
+        '{"error":"invalid api key"}'
+
+        local error_response =
+            "HTTP/1.1 401 Unauthorized\r\n" ..
+            'WWW-Authenticate: ApiKey realm="Access Control"\r\n' ..
+            "Content-Type: application/json\r\n" ..
+            "Cache-Control: no-store\r\n" ..
+            "Content-Length: " .. #error_body .. "\r\n" ..
+            "Connection: close\r\n" ..
+            "\r\n" ..
+            error_body
+
+        send_authorization_data(client, error_response)
+        return
+    end
 
     local content_length = 0
     local length_header = headers["content-length"]
@@ -2178,13 +2576,7 @@ local function handle_authorization_client(client)
         end
     elseif method == "POST"
         and path == "/api/v1/door/event" then
-        if api_key ~= CONFIG.api_key then
-            status = "401 Unauthorized"
-
-            response_body = cjson.encode({
-                error = "invalid api key"
-            })
-        elseif not request_data then
+        if not request_data then
             status = "400 Bad Request"
 
             response_body = cjson.encode({
@@ -2295,13 +2687,7 @@ local function handle_authorization_client(client)
         end
     elseif method == "POST"
         and path == "/api/v1/access/check" then
-        if api_key ~= CONFIG.api_key then
-            status = "401 Unauthorized"
-
-            response_body = cjson.encode({
-                error = "invalid api key"
-            })
-        elseif not request_data then
+        if not request_data then
             status = "400 Bad Request"
 
             response_body = cjson.encode({
@@ -2419,9 +2805,6 @@ local function handle_authorization_client(client)
         "HTTP/1.1 " .. status .. "\r\n" ..
         "Content-Type: " .. response_content_type .. "\r\n" ..
         response_disposition ..
-        "Access-Control-Allow-Origin: *\r\n" ..
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ..
-        "Access-Control-Allow-Headers: Content-Type, X-API-Key\r\n" ..
         "Content-Length: " .. #response_body .. "\r\n" ..
         "Connection: close\r\n" ..
         "\r\n" ..
@@ -2429,7 +2812,21 @@ local function handle_authorization_client(client)
 
     send_authorization_data(client, response)
 end
-local function start_authorization_client(client, tls_context)
+
+local function handle_admin_client(client)
+    local expected_origin = CONFIG.admin_web_origin
+
+    if type(expected_origin) ~= "string" then
+        expected_origin = ""
+    end
+
+    handle_authorization_client(client, expected_origin)
+end
+
+
+local function start_authorization_client(client, tls_context, request_handler)
+    request_handler = request_handler or handle_authorization_client
+
     local poller, poll_error = uv.new_poll(client:getfd())
 
     if not poller then
@@ -2510,7 +2907,7 @@ local function start_authorization_client(client, tls_context)
             end
         end
 
-        handle_authorization_client(client)
+        request_handler(client)
     end)
 
     local resume_connection
@@ -2687,6 +3084,24 @@ local function process(buf, reader)
     end
 end
 
+
+-- ------------------------------------------------------------------
+-- GPIO INPUT CONFIGURATION VALIDATION
+-- ------------------------------------------------------------------
+
+if CONFIG.door_contact_enabled
+    and CONFIG.request_to_exit_enabled
+    and tonumber(CONFIG.door_contact_input)
+    == tonumber(CONFIG.request_to_exit_input) then
+    error(
+        "Invalid configuration: door contact and REX "
+        .. "cannot use the same GPIO input",
+        0
+    )
+end
+
+
+
 -- ------------------------------------------------------------------
 -- DOOR CONTACT
 -- ------------------------------------------------------------------
@@ -2861,6 +3276,7 @@ local function main()
     local authorization_server = nil
     local https_authorization_server = nil
     local https_tls_context = nil
+    local admin_server = nil
 
     if CONFIG.role == "master" then
         authorization_server =
@@ -2876,6 +3292,23 @@ local function main()
 
         if not https_authorization_server then
             log("Failed to start HTTPS authorization API")
+        end
+
+        local admin_start_ok, admin_result, admin_error =
+            pcall(start_admin_server)
+
+        if not admin_start_ok then
+            log(
+                "Administrative gateway startup error: "
+                .. tostring(admin_result)
+            )
+        elseif not admin_result then
+            log(
+                "Administrative gateway unavailable: "
+                .. tostring(admin_error)
+            )
+        else
+            admin_server = admin_result
         end
     end
 
@@ -2945,6 +3378,69 @@ local function main()
                 end
             end
         )
+    end
+
+    local admin_poller = nil
+
+    if admin_server then
+        local poll_error
+
+        admin_poller, poll_error =
+            uv.new_poll(admin_server:getfd())
+
+        if not admin_poller then
+            log(
+                "Could not create administrative socket poller: "
+                .. tostring(poll_error)
+            )
+
+            admin_server:close()
+            admin_server = nil
+        else
+            local poll_started, start_error =
+                admin_poller:start(
+                    "r",
+                    function(err, events)
+                        if err then
+                            log(
+                                "Administrative socket poll error: "
+                                .. tostring(err)
+                            )
+                            return
+                        end
+
+                        if events
+                            and events:find("r", 1, true) then
+                            local client = admin_server:accept()
+
+                            if client then
+                                start_authorization_client(
+                                    client,
+                                    nil,
+                                    handle_admin_client
+                                )
+                            end
+                        end
+                    end
+                )
+
+            if not poll_started then
+                log(
+                    "Could not monitor administrative socket: "
+                    .. tostring(start_error)
+                )
+
+                admin_poller:close()
+                admin_poller = nil
+                admin_server:close()
+                admin_server = nil
+            else
+                log(
+                    "Administrative gateway listening on "
+                    .. ADMIN_SOCKET_PATH
+                )
+            end
+        end
     end
 
 

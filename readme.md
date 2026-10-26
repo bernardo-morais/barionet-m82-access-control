@@ -16,7 +16,10 @@ O Master também pode controlar uma porta local. A inicialização dos relays é
 ## Hardware e dependências
 
 - Barionet M82 com Flexa e acesso ao runtime Lua do equipamento. O `install.json` declara firmware mínimo `2.4.0`.
+- Runtime Lua 5.1 nos equipamentos ensaiados.
 - Bibliotecas Lua: `luv`, `cjson`, `socket` e `ssl`.
+- No Master, `socket.unix.stream` para o adaptador administrativo local.
+- No Master, lighttpd com `mod_proxy`, `mod_auth` e backend `mod_authn_file`, com autenticação HTTP Digest configurada.
 - `curl`, utilizado no envio de eventos e na integração com Loki.
 - Um ou dois leitores Wiegand, conforme o modo da porta.
 - Relay 1 para comando de desbloqueio e Relay 2 para sinalização de alarme.
@@ -78,7 +81,8 @@ O exemplo deve ser revisto antes da instalação. Não representa automaticament
 | --- | --- |
 | `role`, `door_number` | Papel do equipamento e número da porta. |
 | `master_address`, `master_port` | Endereço do Master e porta HTTP. |
-| `api_key` | Chave partilhada para comunicação autenticada entre equipamentos. |
+| `api_key` | Chave partilhada obrigatória nos oito endpoints da API pública HTTP/HTTPS. Chaves vazias e a chave de exemplo são rejeitadas. |
+| `admin_web_origin` | Origem exata da Web UI do Master: protocolo, endereço e porta quando não é a porta padrão. Sem caminho nem barra final. Vazio impede o arranque do adaptador administrativo. |
 | `use_https` | Seleciona HTTPS para a comunicação do Slave com o Master. |
 | `reader1_enabled`, `reader2_enabled` | Ativação dos leitores. |
 | `door_mode`, `unlock_time_ms` | Modo e duração da autorização/desbloqueio. |
@@ -100,7 +104,65 @@ As entradas de contacto e REX são configuráveis; os valores por defeito são I
 
 No Master, a página **Cards** permite consultar e remover credenciais existentes e alterar os seus nomes e permissões. A página **Logs** apresenta eventos e permite descarregar o registo em CSV. As páginas são servidas em `/app/`.
 
-A Web UI utiliza atualmente pedidos diretos à porta 8080, com CORS. O reverse proxy no Lighttpd e a autenticação dos pedidos administrativos de Cards e Logs continuam pendentes. A existência de uma API key na comunicação entre equipamentos não significa que todas as rotas administrativas estejam protegidas.
+Cards e Logs usam o login da Web UI do Master. O lighttpd encaminha os pedidos para a aplicação Lua através de um socket local protegido, sem expor a API key nas páginas.
+
+Os oito endpoints da API HTTP/HTTPS exigem `X-API-Key`. Os pedidos administrativos da Web UI também são sujeitos a validações de origem e proteção contra CSRF.
+
+### Configuração no Master
+
+No Flexa, definir `Administrative web origin` com o endereço utilizado para abrir a Web UI. Exemplo:
+
+```text
+http://192.168.20.88
+```
+
+Usar o endereço do Master da instalação, sem `/app` nem barra final. Um valor vazio impede o arranque do adaptador administrativo. Guardar a configuração reinicia a aplicação; confirmar depois que Cards e Logs continuam acessíveis.
+
+### Encaminhamento no lighttpd
+
+Apenas no Master, acrescentar a seguinte regra a `/etc/lighttpd/conf.d/proxy.conf`, preservando as regras existentes e guardando previamente um backup:
+
+```lighttpd
+$HTTP["url"] =~ "^/api/v1/(badges(/(download|update|delete))?|log(/download)?)$" {
+    auth.require = (
+        "/" => (
+            "method" => "digest",
+            "realm" => "Barix Login",
+            "require" => "user=admin"
+        )
+    )
+
+    proxy.server = (
+        "" => (
+            (
+                "host" => "/var/run/access_control_admin/admin.sock"
+            )
+        )
+    )
+}
+```
+
+Esta regra reutiliza o backend HTTP Digest e o utilizador `admin` já configurados no equipamento. A solução foi validada com o lighttpd a executar como root, permitindo o acesso ao socket protegido.
+
+Validar a configuração:
+
+```sh
+/usr/sbin/lighttpd -tt -f /etc/lighttpd/lighttpd.conf
+```
+
+Só se a validação terminar sem erros, reiniciar o servidor Web:
+
+```sh
+/etc/init.d/lighttpd restart
+```
+
+O reinício interrompe temporariamente a Web UI.
+
+**A regra fica fora do package:** num Master novo, instalar o ZIP não substitui este passo. Após uma atualização de firmware ou reposição de fábrica, confirmar que a regra se mantém.
+
+### HTTPS
+
+A comunicação Slave/Master utiliza HTTPS na porta 8443 na instalação ensaiada. A Web UI continua em HTTP na porta 80; ativar HTTPS administrativo permanece pendente. O login Digest não cifra os dados transmitidos.
 
 ### Inscrição de credenciais
 
@@ -121,7 +183,9 @@ A rota `/api/v1/badges/update` devolve `404` se o ID não existir; não serve pa
 | `GET` | `/api/v1/log` | Consultar eventos. |
 | `GET` | `/api/v1/log/download` | Descarregar eventos em CSV. |
 
-Os pedidos de autorização e de envio de eventos usam o cabeçalho `X-API-Key`.
+Todos os oito endpoints públicos exigem o cabeçalho `X-API-Key`, tanto em HTTP como em HTTPS. Pedidos bem formados sem chave ou com chave incorreta recebem HTTP 401. Pedidos malformados podem ser rejeitados antes, por exemplo com HTTP 400.
+
+A entrada administrativa através do lighttpd usa HTTP Digest e o adaptador local; o navegador não deve enviar a API key.
 
 ### Limites e recuperação
 
@@ -208,36 +272,117 @@ O serviço gere o processo Lua. Não inicies uma segunda instância de `main.lua
 | `config.json` | Configuração local, excluída do Git. |
 | `web_ui/` | Páginas e menu da interface. |
 
-Na raiz do projeto, em PowerShell, gera o ZIP usando a versão do manifest:
+O package deve conter uma configuração inicial sem credenciais reais. Não incluir o `config.json` utilizado nos equipamentos, a base de cartões, chaves privadas ou evidências de testes.
+
+O comando seguinte cria uma pasta temporária, prepara a configuração a partir de `config.example.json` e gera o ZIP com os ficheiros explicitamente selecionados. O `config.json` local do projeto não é alterado.
+
+Antes de gerar uma nova versão, atualizar e rever o `manifest.json`. Não reutilizar uma versão para distribuir conteúdo diferente.
+
+Executar em PowerShell, na raiz do projeto:
 
 ```powershell
+$project = (Get-Location).Path
 $version = (Get-Content .\manifest.json -Raw | ConvertFrom-Json).version
-if ([string]::IsNullOrWhiteSpace([string]$version)) {
-    throw "Versão não encontrada no manifest.json"
+
+if ([string]::IsNullOrWhiteSpace([string]$version) -or
+    $version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Versão inválida no manifest.json."
 }
 
-$packagePath = ".\access_control_flexa-v$version.zip"
+$packagePath = Join-Path $project "access_control_flexa-v$version.zip"
+
 if (Test-Path -LiteralPath $packagePath) {
-    throw "O package já existe. Revê a versão antes de gerar outro ZIP."
+    throw "Este ZIP já existe. Não será substituído."
 }
 
-tar.exe -a -c -f $packagePath manifest.json install.json main.lua config.json config/sdf.json web_ui/cards.html web_ui/index.html web_ui/logs.html web_ui/menu.json
+$null = Get-Command tar.exe -ErrorAction Stop
+
+$buildDir = Join-Path $env:TEMP (
+    "barionet_package_" + [guid]::NewGuid().ToString("N")
+)
+
+New-Item -ItemType Directory -Path $buildDir -ErrorAction Stop | Out-Null
+
+try {
+    $files = @(
+        "manifest.json",
+        "install.json",
+        "main.lua",
+        "config/sdf.json",
+        "web_ui/cards.html",
+        "web_ui/index.html",
+        "web_ui/logs.html",
+        "web_ui/menu.json",
+        "readme.md"
+    )
+
+    foreach ($relative in $files) {
+        $source = Join-Path $project $relative
+        $destination = Join-Path $buildDir $relative
+        $parent = Split-Path -Parent $destination
+
+        New-Item -ItemType Directory -Path $parent -Force -ErrorAction Stop |
+            Out-Null
+
+        Copy-Item -LiteralPath $source -Destination $destination -ErrorAction Stop
+    }
+
+    $initial = Get-Content .\config.example.json -Raw |
+        ConvertFrom-Json -ErrorAction Stop
+
+    $parameters = $initial.AppParam.access_control
+
+    if ($null -eq $parameters) {
+        throw "Estrutura inesperada no config.example.json."
+    }
+
+    $parameters.role = "slave"
+    $parameters.api_key = ""
+
+    $parameters | Add-Member -MemberType NoteProperty `
+        -Name admin_web_origin -Value "" -Force
+
+    $initialJson = $initial | ConvertTo-Json -Depth 20
+
+    [System.IO.File]::WriteAllText(
+        (Join-Path $buildDir "config.json"),
+        $initialJson,
+        [System.Text.UTF8Encoding]::new($false)
+    )
+
+    $archiveFiles = @($files) + @("config.json")
+
+    tar.exe -a -c -f $packagePath -C $buildDir @archiveFiles
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "A criação do ZIP falhou. Não distribuir um ficheiro parcial."
+    }
+
+    tar.exe -tf $packagePath
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "Não foi possível listar o conteúdo do ZIP."
+    }
+
+    Get-FileHash -LiteralPath $packagePath -Algorithm SHA256
+}
+finally {
+    Remove-Item -LiteralPath $buildDir -Recurse -Force
+}
 ```
 
-O comando inclui o `config.json` local: revê o seu conteúdo antes de distribuir o package. A base CSV, os certificados e os protótipos de teste não são incluídos.
+O exemplo `config.example.json` deve conter apenas valores demonstrativos, sem segredos. A configuração incluída no ZIP inicia com papel Slave e API key vazia; exige configuração antes da utilização.
 
-Confirma que o comando terminou com sucesso e consulta o conteúdo:
+Os ficheiros devem ficar na raiz do ZIP, sem uma pasta exterior. A regra do lighttpd não é instalada por este comando; seguir a secção de configuração administrativa do Master.
 
-```powershell
-tar.exe -tf $packagePath
-```
-
-Os ficheiros devem estar na raiz do ZIP, sem uma pasta exterior. A versão no manifest deve identificar o conteúdo efetivamente distribuído.
+Antes de atualizar um equipamento existente, guardar a sua configuração e confirmar como o instalador Flexa trata o `config.json` incluído no package. Não assumir que os valores anteriores são preservados automaticamente.
 
 ## Limitações e trabalho pendente
 
-- Autenticação administrativa das páginas Cards e Logs e respetivas rotas.
-- Reverse proxy no Lighttpd e revisão do acesso direto à API HTTP.
+- Ativar e validar HTTPS para a Web UI administrativa.
+- Validar a instalação do novo ZIP através do Flexa, incluindo o tratamento da configuração existente.
+- A configuração do proxy no Master continua a exigir o procedimento externo ao package descrito neste documento.
+- Concluir a instalação física definitiva e os testes de aceitação pendentes; os ensaios de bancada não substituem T-185 e T-186.
 - Validação do procedimento de renovação dos certificados no ambiente utilizado.
 - Suporte Wiegand limitado aos formatos e à gama de identificações descritos acima.
 

@@ -78,6 +78,24 @@
                     {
                       "c_type": "param",
                       "c_data": {
+                        "label": "Administrative web origin",
+                        "key": "admin_web_origin",
+                        "var_type": "string",
+                        "type": "text",
+                        "type_properties": {
+                          "widget": "input",
+                          "regexp": "^(https?://[^\\s/@?#]+)?$"
+                        },
+                        "default_value": "",
+                        "placeholder": "http://192.168.20.88",
+                        "required": false,
+                        "tooltip": "Exact browser origin: scheme, host and optional non-default port. No path or trailing slash. Empty blocks administrative gateway requests.",
+                        "help": "Example: http://192.168.20.88 for pages served on HTTP port 80. Do not append /app or a trailing slash. This setting does not enable HTTPS or change the device address."
+                      }
+                    },
+                    {
+                      "c_type": "param",
+                      "c_data": {
                         "label": "Learning mode",
                         "key": "learning_mode",
                         "var_type": "boolean",
@@ -146,7 +164,7 @@
                 "widget": "input",
                 "regexp": ".+"
               },
-              "default_value": "example-secret-key",
+              "default_value": "",
               "required": true
             }
           },
@@ -251,7 +269,8 @@
                         },
                         "default_value": 2,
                         "required": true,
-                        "tooltip": "Physical M82 input used for the request-to-exit button."
+                        "tooltip": "Physical M82 input used for REX. Must differ from the door contact input when both are enabled.",
+                        "help": "The REX and door contact must use different physical GPIO inputs when both functions are enabled. Valid inputs: 1-4."
                       }
                     },
                     {
@@ -390,7 +409,8 @@
               },
               "default_value": 1,
               "required": true,
-              "tooltip": "Physical M82 input used for the door contact."
+              "tooltip": "Physical M82 input used for the door contact. Must differ from the REX input when both are enabled.",
+              "help": "The door contact and REX must use different physical GPIO inputs when both functions are enabled. Valid inputs: 1-4."
             }
           },
           {
