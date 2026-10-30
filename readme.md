@@ -2,7 +2,7 @@
 
 Aplicação Lua de controlo de acessos para o Barionet M82, integrada no Flexa e baseada na especificação `barionet_m82_access_control_spec`.
 
-**Versão candidata 2.0.4-rc.3 (não aprovada para produção):** consolida o `main.lua` ensaiado no Barionet `.61` (SHA-256 `c8a7269c29bdb7b5eb29ffb614e1c8a2745757930f9179bdd352a65f8580b14b`). Inclui provisionamento automático da identidade TLS de um Master novo e pinning SHA-256 também nos eventos HTTPS enviados pelo Slave. O proxy administrativo é gerido de forma condicional. As validações de instalação limpa, atualização via Flexa e HTTPS da Web UI ainda estão pendentes.
+**Versão candidata 2.0.4-rc.3 (não aprovada para produção):** consolida o `main.lua` ensaiado no Barionet `.61` (SHA-256 `c8a7269c29bdb7b5eb29ffb614e1c8a2745757930f9179bdd352a65f8580b14b`). Inclui provisionamento automático da identidade TLS de um Master novo e pinning SHA-256 também nos eventos HTTPS enviados pelo Slave. O proxy administrativo é gerido de forma condicional. A reinstalação do RC3 através do Flexa já foi validada no dispositivo de ensaio `.61`, com preservação da configuração. Continuam pendentes uma instalação genuinamente limpa e o HTTPS da Web UI administrativa.
 
 O sistema centraliza cartões e permissões num Master e permite controlar até oito portas, com dois leitores Wiegand por porta.
 
@@ -131,7 +131,7 @@ O Slave e o Master sem origem administrativa desativam apenas as regras de propr
 
 A recuperação usa um ficheiro de backup root-owned, sincronização de ficheiros/diretório e substituição atómica. Uma configuração de terceiros não é sobrescrita. Não é possível garantir o comportamento perante corte de energia sem ensaiar o firmware e o sistema de ficheiros reais.
 
-**Estado da RC3:** a gestão do proxy, a sonda de saúde e a alteração Master→Slave foram ensaiadas no equipamento `.61`, mas falta validar uma instalação Flexa limpa, reinstalação/atualização, rollback em falha e os testes completos da Web UI num dispositivo novo. O Master original `.88` mantém o proxy legado, sem migração automática.
+**Estado da RC3:** no equipamento de ensaio `.61` foram validados a gestão do proxy V2, a sonda de saúde com HTTP Digest, cenários simulados de recuperação de transações interrompidas, o reinício, a reinstalação RC3 via Flexa com preservação da configuração e a mudança Master→Slave. Cards e Logs funcionaram no Master de ensaio, mas não foram testados numa instalação genuinamente limpa. O Master original `.88` mantém o proxy legado, sem migração automática.
 
 ### HTTPS
 
@@ -258,7 +258,7 @@ O serviço gere o processo Lua. Não inicies uma segunda instância de `main.lua
 | `config.json`         | Configuração local, excluída do Git.           |
 | `web_ui/`             | Páginas e menu da interface.                   |
 
-O ZIP inclui apenas `config.example.json`, com valores ilustrativos; **não inclui** `config.json` de qualquer equipamento. A RC3 ainda necessita de ensaios de atualização para demonstrar como o Flexa preserva os parâmetros locais. Não incluir `config.json` real, base de cartões, chaves privadas ou evidências de testes.
+O ZIP inclui apenas `config.example.json`, com valores ilustrativos; **não inclui** `config.json` de qualquer equipamento. A reinstalação RC3 no dispositivo de ensaio `.61` preservou `config.json`, a base de cartões e os ficheiros TLS existentes. Esta evidência não substitui uma instalação genuinamente limpa nem prova todas as trajetórias de atualização a partir de versões anteriores. Não incluir `config.json` real, base de cartões, chaves privadas ou evidências de testes.
 
 O comando seguinte cria uma pasta temporária e gera o ZIP apenas com os ficheiros explicitamente selecionados. O `config.json` local do projeto não é incluído nem alterado.
 
@@ -295,6 +295,7 @@ try {
     "install.json",
     "main.lua",
     "config/sdf.json",
+    "config.example.json",
     "lighttpd/access_control_proxy.conf",
     "web_ui/cards.html",
     "web_ui/index.html",
@@ -337,15 +338,23 @@ O ficheiro `config.example.json` contém apenas valores demonstrativos, sem segr
 
 Os ficheiros devem ficar na raiz do ZIP, sem uma pasta exterior. O comando inclui `lighttpd/access_control_proxy.conf`; no Master, a aplicação candidata tenta gerir automaticamente o ficheiro de configuração ativo após o arranque.
 
-Antes de atualizar um equipamento existente, guardar a sua configuração e confirmar como o instalador Flexa trata o `config.json` incluído no package. Não assumir que os valores anteriores são preservados automaticamente.
+Antes de atualizar um equipamento existente, guardar a sua configuração e confirmar como o instalador Flexa trata o `config.json` já existente no dispositivo. O ZIP não inclui `config.json`; a preservação foi testada na reinstalação RC3 em `.61`, mas não numa instalação genuinamente limpa ou em todas as versões anteriores.
+
+## Evidências de ensaio do RC3 (bancada, 29–30/10/2026)
+
+- **Slave `.61` / Master `.88`:** autorizações `ALLOW` e rejeições `DENY` nos Readers 1 e 2, com validação da CA, identidade IP e pin TLS; Relay 1 ativado apenas após autorização, Relay 2 inativo nos acessos normais.
+- **Contacto da porta:** abertura autorizada e fecho na porta 3, com eventos `door_open` e `door_closed` recebidos no Master; sem alarme indevido. Os ensaios de alarme, porta mantida aberta e REX foram realizados anteriormente ao restauro do Slave.
+- **Master de ensaio `.61`:** criação automática de identidade TLS, acesso administrativo Cards/Logs através do proxy V2, reinício completo, reinstalação RC3 via Flexa, preservação de configuração/dados/certificados e ensaios de recuperação de proxy/TLS.
+- **Master original `.88`:** manteve-se funcional com o encaminhamento legado V1; os ensaios de migração automática V1→V2 não foram considerados concluídos.
+- **Âmbito:** os ensaios de bancada não equivalem a uma instalação genuinamente limpa, à validação da Web UI em HTTPS ou aos testes de aceitação na instalação física definitiva.
 
 ## Limitações e trabalho pendente
 
 - Ativar e validar HTTPS para a Web UI administrativa.
-- Validar a instalação do novo ZIP através do Flexa, incluindo o tratamento da configuração existente.
-- Confirmar no firmware a instalação/atualização/desativação automática do proxy com rollback e sonda local, incluindo os limites de compatibilidade do lighttpd.
+- Validar uma instalação genuinamente limpa do ZIP num dispositivo novo, incluindo a criação inicial de `config.json` a partir do SDF; a reinstalação RC3 em `.61` com preservação dos dados já foi testada.
+- Verificar num dispositivo sem configuração anterior a ativação automática do proxy, a sonda local e as condições de rollback. No `.61`, a ativação do proxy V2 e os cenários simulados de recuperação de transações interrompidas já passaram.
 - Concluir a instalação física definitiva e os testes de aceitação pendentes; os ensaios de bancada não substituem T-185 e T-186.
-- Confirmar funcionamento *fail-closed* e recuperação nas instalações novas: os testes de bancada com `.61` comprovaram recusa por pin incorreto, API key incorreta e timeout, e posterior autorização normal (Relay 1 por 9,94 s).
+- Validar também o comportamento *fail-closed* numa instalação genuinamente limpa. No `.61` já passaram os testes de recusa por pin incorreto, API key incorreta e indisponibilidade do Master, seguidos de recuperação e autorização normal.
 - Validação do procedimento de renovação dos certificados no ambiente utilizado.
 - Suporte Wiegand limitado aos formatos e à gama de identificações descritos acima.
 
