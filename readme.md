@@ -2,7 +2,7 @@
 
 Aplicação Lua de controlo de acessos para o Barionet M82, integrada no Flexa e baseada na especificação `barionet_m82_access_control_spec`.
 
-**Versão candidata 2.0.4-rc.3 (não aprovada para produção):** consolida o `main.lua` ensaiado no Barionet `.61` (SHA-256 `c8a7269c29bdb7b5eb29ffb614e1c8a2745757930f9179bdd352a65f8580b14b`). Inclui provisionamento automático da identidade TLS de um Master novo e pinning SHA-256 também nos eventos HTTPS enviados pelo Slave. O proxy administrativo é gerido de forma condicional. A reinstalação do RC3 através do Flexa já foi validada no dispositivo de ensaio `.61`, com preservação da configuração. Continuam pendentes uma instalação genuinamente limpa e o HTTPS da Web UI administrativa.
+**Versão candidata 2.0.4 (pré-release, não aprovada para produção):** mantém o `main.lua` validado na RC3 (SHA-256 `c8a7269c29bdb7b5eb29ffb614e1c8a2745757930f9179bdd352a65f8580b14b`). Inclui provisionamento automático da identidade TLS de um Master novo, pinning SHA-256 nas comunicações HTTPS do Slave e gestão condicional do proxy administrativo. A reinstalação da RC3 através do Flexa foi validada no Slave `.61`, com preservação da configuração e dos certificados TLS. Continua pendente a validação de uma instalação completamente limpa num dispositivo novo. O HTTPS da Web UI administrativa é opcional e não está incluído no âmbito desta release.
 
 O sistema centraliza cartões e permissões num Master e permite controlar até oito portas, com dois leitores Wiegand por porta.
 
@@ -135,7 +135,7 @@ A recuperação usa um ficheiro de backup root-owned, sincronização de ficheir
 
 ### HTTPS
 
-A comunicação Slave/Master utiliza HTTPS na porta 8443 na instalação ensaiada. A Web UI continua em HTTP na porta 80; ativar HTTPS administrativo permanece pendente. O login Digest não cifra os dados transmitidos.
+A comunicação Slave/Master utiliza HTTPS na porta 8443 na instalação ensaiada. A Web UI administrativa mantém HTTP na porta 80 com autenticação Digest. O HTTPS administrativo é opcional e está fora do âmbito desta versão. A autenticação Digest não cifra o tráfego HTTP.
 
 ### Inscrição de credenciais
 
@@ -210,16 +210,16 @@ Os ficheiros TLS ficam fora do package, em `/mnt/data/access_control/tls`:
    ```
 
 4. Em **cada Slave**, configurar `master_address`, `use_https=true` e `tls_master_cert_sha256` no SDF. São aceites 64 caracteres hexadecimais ou o formato com dois pontos devolvido pelo OpenSSL. **Não usar o fingerprint do ficheiro `master.crt` local do Slave**.
-5. Antes de atualizar para esta revisão um Slave que já tem `use_https=true`, **preparar** a chave `tls_master_cert_sha256` no `config.json` existente, com cópia de segurança. A 2.0.4-rc.1 ignora este parâmetro adicional, mas o SDF dessa versão ainda não permite editá-lo. Usar o procedimento pré-RC2 validado; depois de instalar a RC2 o campo passa a estar disponível no SDF. **Sem fingerprint válido, a RC2 recusa arrancar como Slave HTTPS** (fail closed).
+5. **Migração de instalações antigas (RC1/RC2):** num Slave que já utiliza `use_https=true`, preparar e verificar `tls_master_cert_sha256` antes da atualização, com possibilidade de rollback. A RC1 não disponibilizava este campo no SDF; a RC2 passou a disponibilizá-lo e recusa operar como Slave HTTPS sem fingerprint válido (*fail closed*). Numa instalação nova da 2.0.4, configurar diretamente o fingerprint no SDF.
 6. Verificar o certificado real do Master e o respetivo IP/SAN; depois ensaiar uma autorização real. A verificação da CA e o pinning são ambos exigidos na autorização por LuaSec. Os eventos HTTPS enviados pelo worker Lua do Slave também validam CA, identidade IP e fingerprint SHA-256 do certificado do Master antes de transmitir dados.
 
-`use_https=false` mantém o protocolo HTTP para compatibilidade e **não deve ser utilizado em redes não confiáveis**: a API key segue no tráfego. O Master tenta iniciar a API HTTPS mesmo que o seu próprio `use_https` seja `false`. Se não existir identidade TLS, a RC3 tenta gerá-la automaticamente; se falhar ou se a identidade existente for inválida, a API HTTPS não deve ser considerada operacional.
+`use_https=false` mantém o protocolo HTTP para compatibilidade e **não deve ser utilizado em redes não confiáveis**: a API key segue no tráfego. O Master tenta iniciar a API HTTPS mesmo que o seu próprio `use_https` seja `false`. Se não existir identidade TLS, a aplicação tenta gerá-la automaticamente; se falhar ou se a identidade existente for inválida, a API HTTPS não deve ser considerada operacional.
 
 A renovação do certificado do Master exige **coordenação prévia dos Slaves**: atualizar os pins de cada Slave para o novo certificado numa janela controlada, com rollback disponível, e testar a autorização depois da troca. Esta revisão não implementa rotação de dois pins; a criação automática de certificados aplica-se à instalação inicial de um Master sem identidade TLS.
 
-### HTTPS da Web UI administrativa
+### HTTPS da Web UI administrativa (opcional)
 
-O HTTPS da Web UI é gerido pelo **lighttpd/firmware**, não pela API Lua da porta 8443. Quando suportado no firmware, ativar/configurar HTTPS na administração do equipamento, verificar o certificado apresentado ao browser e atualizar `admin_web_origin` para a origem `https://...` exata (incluindo a porta quando não padrão). A alteração da origem deve ser coordenada com a alteração de protocolo para não bloquear Cards/Logs.
+Esta versão não configura automaticamente HTTPS para a Web UI administrativa. Na instalação de testes atual, a interface utiliza HTTP através do lighttpd, com autenticação Digest, que não cifra o tráfego. A eventual ativação de HTTPS administrativo é uma melhoria opcional, a tratar separadamente através do firmware. Nesse caso, será necessário validar o certificado apresentado ao browser e atualizar `admin_web_origin` para a origem HTTPS exata.
 
 A configuração automática do reverse proxy continua a encaminhar as rotas `/api/v1/badges` e `/api/v1/log` para o socket UNIX local; não configura por si só o listener TLS, certificado ou redirecionamento HTTPS do firmware. Um certificado Web autoassinado **cifra** o tráfego, mas não oferece identidade de servidor verificada sem uma âncora de confiança instalada no cliente. Não considerar a Web UI protegida por TLS apenas porque o backend entre Master e Slave usa HTTPS.
 
@@ -350,7 +350,7 @@ Antes de atualizar um equipamento existente, guardar a sua configuração e conf
 
 ## Limitações e trabalho pendente
 
-- Ativar e validar HTTPS para a Web UI administrativa.
+- A Web UI administrativa funciona em HTTP com autenticação Digest, sem cifragem do tráfego. A implementação de HTTPS administrativo é uma melhoria opcional futura, fora do âmbito da versão 2.0.4.
 - Validar uma instalação genuinamente limpa do ZIP num dispositivo novo, incluindo a criação inicial de `config.json` a partir do SDF; a reinstalação RC3 em `.61` com preservação dos dados já foi testada.
 - Verificar num dispositivo sem configuração anterior a ativação automática do proxy, a sonda local e as condições de rollback. No `.61`, a ativação do proxy V2 e os cenários simulados de recuperação de transações interrompidas já passaram.
 - Concluir a instalação física definitiva e os testes de aceitação pendentes; os ensaios de bancada não substituem T-185 e T-186.
