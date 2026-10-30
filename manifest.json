@@ -1,6 +1,5 @@
 {
-  "name": "ACCESS_CONTROL",
-  "version": "2.0.3",
-  "author": "Bernardo Morais"
+    "name": "ACCESS_CONTROL",
+    "version": "2.0.4-rc.3",
+    "author": "Bernardo Morais"
 }
-

@@ -22,3 +22,7 @@ evidencias_testes/
 # Base de dados e certificado locais
 /access.csv
 /ca.crt
+
+/backups/
+
+/release_204_work/

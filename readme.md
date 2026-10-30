@@ -2,6 +2,8 @@
 
 Aplicação Lua de controlo de acessos para o Barionet M82, integrada no Flexa e baseada na especificação `barionet_m82_access_control_spec`.
 
+**Versão candidata 2.0.4-rc.3 (não aprovada para produção):** consolida o `main.lua` ensaiado no Barionet `.61` (SHA-256 `c8a7269c29bdb7b5eb29ffb614e1c8a2745757930f9179bdd352a65f8580b14b`). Inclui provisionamento automático da identidade TLS de um Master novo e pinning SHA-256 também nos eventos HTTPS enviados pelo Slave. O proxy administrativo é gerido de forma condicional. As validações de instalação limpa, atualização via Flexa e HTTPS da Web UI ainda estão pendentes.
+
 O sistema centraliza cartões e permissões num Master e permite controlar até oito portas, com dois leitores Wiegand por porta.
 
 ## Arquitetura
@@ -29,11 +31,11 @@ A fechadura e a respetiva alimentação devem ser selecionadas de acordo com as 
 
 ## Modos da porta
 
-| Utilização | `door_mode` | REX | Comportamento |
-| --- | --- | --- | --- |
-| Double sided | `secured_both_sides` | Não monitorizado neste modo | Reader 1 e Reader 2 podem autorizar o desbloqueio. |
-| Single sided com REX | `single_sided` | Ativo | Reader 1 autoriza a entrada; o REX autoriza a saída e ativa o Relay 1. |
-| Single sided sem REX | `single_sided` | Inativo | Reader 1 autoriza a entrada; a saída mecânica interior é livre. |
+| Utilização           | `door_mode`          | REX                         | Comportamento                                                          |
+| -------------------- | -------------------- | --------------------------- | ---------------------------------------------------------------------- |
+| Double sided         | `secured_both_sides` | Não monitorizado neste modo | Reader 1 e Reader 2 podem autorizar o desbloqueio.                     |
+| Single sided com REX | `single_sided`       | Ativo                       | Reader 1 autoriza a entrada; o REX autoriza a saída e ativa o Relay 1. |
+| Single sided sem REX | `single_sided`       | Inativo                     | Reader 1 autoriza a entrada; a saída mecânica interior é livre.        |
 
 Em `single_sided`, o Reader 2 é ignorado. Cada leitor também tem de estar ativado na configuração para ser monitorizado.
 
@@ -77,30 +79,31 @@ if (-not (Test-Path -LiteralPath .\config.json)) {
 
 O exemplo deve ser revisto antes da instalação. Não representa automaticamente a configuração de produção.
 
-| Parâmetro | Função |
-| --- | --- |
-| `role`, `door_number` | Papel do equipamento e número da porta. |
-| `master_address`, `master_port` | Endereço do Master e porta HTTP. |
-| `api_key` | Chave partilhada obrigatória nos oito endpoints da API pública HTTP/HTTPS. Chaves vazias e a chave de exemplo são rejeitadas. |
-| `admin_web_origin` | Origem exata da Web UI do Master: protocolo, endereço e porta quando não é a porta padrão. Sem caminho nem barra final. Vazio impede o arranque do adaptador administrativo. |
-| `use_https` | Seleciona HTTPS para a comunicação do Slave com o Master. |
-| `reader1_enabled`, `reader2_enabled` | Ativação dos leitores. |
-| `door_mode`, `unlock_time_ms` | Modo e duração da autorização/desbloqueio. |
-| `door_contact_enabled`, `door_contact_input`, `door_contact_active_state` | Monitorização do contacto e interpretação do seu estado. |
-| `request_to_exit_enabled`, `request_to_exit_input`, `request_to_exit_active_state` | Monitorização do REX e nível ativo. |
-| `door_open_timeout_ms`, `alarm_relay_enabled` | Prazo de porta aberta e utilização do alarme. |
-| `learning_mode` | Ativação do modo de aprendizagem de credenciais. |
-| `loki_enabled`, `loki_url`, `log_door_events_to_loki` | Envio de eventos para Loki. |
+| Parâmetro                                                                          | Função                                                                                                                                                                       |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `role`, `door_number`                                                              | Papel do equipamento e número da porta.                                                                                                                                      |
+| `master_address`, `master_port`                                                    | Endereço do Master e porta HTTP.                                                                                                                                             |
+| `api_key`                                                                          | Chave partilhada obrigatória nos oito endpoints da API pública HTTP/HTTPS. Chaves vazias e a chave de exemplo são rejeitadas.                                                |
+| `admin_web_origin`                                                                 | Origem exata da Web UI do Master: protocolo, endereço e porta quando não é a porta padrão. Sem caminho nem barra final. Vazio impede o arranque do adaptador administrativo. |
+| `use_https`                                                                        | Seleciona HTTPS para a comunicação do Slave com o Master.                                                                                                                    |
+| `tls_master_cert_sha256`                                                           | Fingerprint SHA-256 **obrigatório no Slave quando `use_https=true`**; configurável no SDF, em 64 dígitos hexadecimais ou no formato com `:` apresentado pelo OpenSSL.          |
+| `reader1_enabled`, `reader2_enabled`                                               | Ativação dos leitores.                                                                                                                                                       |
+| `door_mode`, `unlock_time_ms`                                                      | Modo e duração da autorização/desbloqueio.                                                                                                                                   |
+| `door_contact_enabled`, `door_contact_input`, `door_contact_active_state`          | Monitorização do contacto e interpretação do seu estado.                                                                                                                     |
+| `request_to_exit_enabled`, `request_to_exit_input`, `request_to_exit_active_state` | Monitorização do REX e nível ativo.                                                                                                                                          |
+| `door_open_timeout_ms`, `alarm_relay_enabled`                                      | Prazo de porta aberta e utilização do alarme.                                                                                                                                |
+| `learning_mode`                                                                    | Ativação do modo de aprendizagem de credenciais.                                                                                                                             |
+| `loki_enabled`, `loki_url`, `log_door_events_to_loki`                              | Envio de eventos para Loki.                                                                                                                                                  |
 
 As entradas de contacto e REX são configuráveis; os valores por defeito são Input 1 e Input 2, respetivamente. A polaridade deve corresponder à instalação.
 
 ## Comunicação e Web UI
 
-| Porta | Serviço |
-| --- | --- |
-| 80 | Lighttpd: Flexa e Web UI. |
-| 8080 | API HTTP Lua, na configuração por defeito. |
-| 8443 | API HTTPS Lua. |
+| Porta | Serviço                                    |
+| ----- | ------------------------------------------ |
+| 80    | Lighttpd: Flexa e Web UI.                  |
+| 8080  | API HTTP Lua, na configuração por defeito. |
+| 8443  | API HTTPS Lua.                             |
 
 No Master, a página **Cards** permite consultar e remover credenciais existentes e alterar os seus nomes e permissões. A página **Logs** apresenta eventos e permite descarregar o registo em CSV. As páginas são servidas em `/app/`.
 
@@ -118,47 +121,17 @@ http://192.168.20.88
 
 Usar o endereço do Master da instalação, sem `/app` nem barra final. Um valor vazio impede o arranque do adaptador administrativo. Guardar a configuração reinicia a aplicação; confirmar depois que Cards e Logs continuam acessíveis.
 
-### Encaminhamento no lighttpd
+### Encaminhamento no lighttpd (candidato 2.0.4)
 
-Apenas no Master, acrescentar a seguinte regra a `/etc/lighttpd/conf.d/proxy.conf`, preservando as regras existentes e guardando previamente um backup:
+No Master com `admin_web_origin` e uma chave API real configuradas, a aplicação prepara automaticamente a regra administrativa de `lighttpd/access_control_proxy.conf`. O firmware suportado deve incluir `conf.d/proxy.conf`, `mod_auth`, `mod_proxy` e uma conta HTTP Digest `admin` no realm `Barix Login`. A aplicação não altera os templates do fabricante.
 
-```lighttpd
-$HTTP["url"] =~ "^/api/v1/(badges(/(download|update|delete))?|log(/download)?)$" {
-    auth.require = (
-        "/" => (
-            "method" => "digest",
-            "realm" => "Barix Login",
-            "require" => "user=admin"
-        )
-    )
+O processo verifica pré-requisitos, preserva um backup até confirmar uma sonda de encaminhamento em loopback, pede um reload gradual ao lighttpd e deixa o gateway administrativo indisponível se a ativação não for comprovada. A sonda `/__access_control_probe_v204` não permite aceder a cartões ou registos; apenas é encaminhada pelo lighttpd a partir de `127.0.0.1`.
 
-    proxy.server = (
-        "" => (
-            (
-                "host" => "/var/run/access_control_admin/admin.sock"
-            )
-        )
-    )
-}
-```
+O Slave e o Master sem origem administrativa desativam apenas as regras de propriedade identificável da aplicação. A regra manual da 2.0.3 é reconhecida e preservada, sem migração automática nem eliminação; deve ser revista quando se altera o papel desse equipamento.
 
-Esta regra reutiliza o backend HTTP Digest e o utilizador `admin` já configurados no equipamento. A solução foi validada com o lighttpd a executar como root, permitindo o acesso ao socket protegido.
+A recuperação usa um ficheiro de backup root-owned, sincronização de ficheiros/diretório e substituição atómica. Uma configuração de terceiros não é sobrescrita. Não é possível garantir o comportamento perante corte de energia sem ensaiar o firmware e o sistema de ficheiros reais.
 
-Validar a configuração:
-
-```sh
-/usr/sbin/lighttpd -tt -f /etc/lighttpd/lighttpd.conf
-```
-
-Só se a validação terminar sem erros, reiniciar o servidor Web:
-
-```sh
-/etc/init.d/lighttpd restart
-```
-
-O reinício interrompe temporariamente a Web UI.
-
-**A regra fica fora do package:** num Master novo, instalar o ZIP não substitui este passo. Após uma atualização de firmware ou reposição de fábrica, confirmar que a regra se mantém.
+**Estado da RC3:** a gestão do proxy, a sonda de saúde e a alteração Master→Slave foram ensaiadas no equipamento `.61`, mas falta validar uma instalação Flexa limpa, reinstalação/atualização, rollback em falha e os testes completos da Web UI num dispositivo novo. O Master original `.88` mantém o proxy legado, sem migração automática.
 
 ### HTTPS
 
@@ -172,16 +145,16 @@ A rota `/api/v1/badges/update` devolve `404` se o ID não existir; não serve pa
 
 ### API principal
 
-| Método | Rota | Finalidade |
-| --- | --- | --- |
-| `POST` | `/api/v1/access/check` | Pedir autorização de acesso. |
-| `POST` | `/api/v1/door/event` | Enviar eventos de porta. |
-| `GET` | `/api/v1/badges` | Consultar cartões. |
-| `GET` | `/api/v1/badges/download` | Descarregar a base CSV. |
-| `POST` | `/api/v1/badges/update` | Atualizar o nome e as permissões de um cartão existente. |
-| `POST` | `/api/v1/badges/delete` | Remover um cartão. |
-| `GET` | `/api/v1/log` | Consultar eventos. |
-| `GET` | `/api/v1/log/download` | Descarregar eventos em CSV. |
+| Método | Rota                      | Finalidade                                               |
+| ------ | ------------------------- | -------------------------------------------------------- |
+| `POST` | `/api/v1/access/check`    | Pedir autorização de acesso.                             |
+| `POST` | `/api/v1/door/event`      | Enviar eventos de porta.                                 |
+| `GET`  | `/api/v1/badges`          | Consultar cartões.                                       |
+| `GET`  | `/api/v1/badges/download` | Descarregar a base CSV.                                  |
+| `POST` | `/api/v1/badges/update`   | Atualizar o nome e as permissões de um cartão existente. |
+| `POST` | `/api/v1/badges/delete`   | Remover um cartão.                                       |
+| `GET`  | `/api/v1/log`             | Consultar eventos.                                       |
+| `GET`  | `/api/v1/log/download`    | Descarregar eventos em CSV.                              |
 
 Todos os oito endpoints públicos exigem o cabeçalho `X-API-Key`, tanto em HTTP como em HTTPS. Pedidos bem formados sem chave ou com chave incorreta recebem HTTP 401. Pedidos malformados podem ser rejeitados antes, por exemplo com HTTP 400.
 
@@ -218,24 +191,37 @@ O registo central mantém até 500 eventos em memória; não é persistente entr
 
 ## HTTPS e certificados
 
+A comunicação **Slave → Master** usa a API HTTPS Lua da porta `8443`; é independente do HTTPS das páginas Cards/Logs servidas pelo lighttpd do firmware.
+
 Os ficheiros TLS ficam fora do package, em `/mnt/data/access_control/tls`:
 
-- Master: `master.crt` e `master.key`.
-- Slave: `ca.crt`, para validar o certificado do Master.
+- **Master:** `ca.crt`, `ca.key`, `master.crt` e `master.key`; as chaves privadas são protegidas e nunca devem ser copiadas para os Slaves ou incluídas no package.
+- **Slave:** `ca.crt`, que deve confiar na CA emissora do certificado apresentado pelo Master. O Slave não precisa de `master.crt` nem de `master.key` para enviar autorizações ou eventos.
+- Não distribuir certificados, chaves privadas, `config.json` de produção ou passwords dentro do ZIP Flexa.
 
-O pedido de autorização por LuaSec usa TLS 1.2, valida a cadeia através de `ca.crt` e verifica o fingerprint SHA-256 definido em `TLS_MASTER_CERT_SHA256`, no `main.lua`. O envio de eventos usa `curl --cacert`, sem essa comparação adicional de fingerprint; o certificado deve corresponder ao endereço usado em `master_address`.
+### Provisionamento e portabilidade
 
-O Master tenta iniciar as APIs HTTP e HTTPS no arranque. `use_https` seleciona o protocolo dos pedidos enviados pelo Slave; não desativa a API HTTP do Master. Se o contexto TLS não puder ser criado, a API HTTPS não arranca e o erro é registado.
+1. Num **Master novo**, com relógio válido e ferramentas OpenSSL disponíveis, o `main.lua` candidato gera automaticamente uma CA local e a identidade de servidor (certificado com SAN dos endereços IPv4 do dispositivo), armazenando-as em `/mnt/data/access_control/tls`. Uma identidade existente válida é reutilizada, e os ficheiros não devem ser recriados em cada arranque. **Guardar um backup seguro**, incluindo as chaves privadas do Master; não incluir chaves no ZIP nem copiá-las para Slaves. Uma CA gerada localmente não substitui uma política de confiança/backup adequada.
+2. Distribuir a cada Slave **apenas** a CA pública `ca.crt` do Master, por um canal autenticado e após confirmar a sua identidade.
+3. Obter no **Master** o fingerprint público do certificado que apresenta na porta 8443:
 
-Antes de utilizar HTTPS, instala certificados adequados ao endereço do Master, configura a confiança da CA nos Slaves e atualiza o fingerprint no código. A renovação do certificado requer uma atualização coordenada: Slaves com o fingerprint antigo rejeitam o novo certificado.
+   ```sh
+   openssl x509 -in /mnt/data/access_control/tls/master.crt -noout -fingerprint -sha256
+   ```
 
-Protege a chave privada do Master no equipamento:
+4. Em **cada Slave**, configurar `master_address`, `use_https=true` e `tls_master_cert_sha256` no SDF. São aceites 64 caracteres hexadecimais ou o formato com dois pontos devolvido pelo OpenSSL. **Não usar o fingerprint do ficheiro `master.crt` local do Slave**.
+5. Antes de atualizar para esta revisão um Slave que já tem `use_https=true`, **preparar** a chave `tls_master_cert_sha256` no `config.json` existente, com cópia de segurança. A 2.0.4-rc.1 ignora este parâmetro adicional, mas o SDF dessa versão ainda não permite editá-lo. Usar o procedimento pré-RC2 validado; depois de instalar a RC2 o campo passa a estar disponível no SDF. **Sem fingerprint válido, a RC2 recusa arrancar como Slave HTTPS** (fail closed).
+6. Verificar o certificado real do Master e o respetivo IP/SAN; depois ensaiar uma autorização real. A verificação da CA e o pinning são ambos exigidos na autorização por LuaSec. Os eventos HTTPS enviados pelo worker Lua do Slave também validam CA, identidade IP e fingerprint SHA-256 do certificado do Master antes de transmitir dados.
 
-```sh
-chmod 600 /mnt/data/access_control/tls/master.key
-```
+`use_https=false` mantém o protocolo HTTP para compatibilidade e **não deve ser utilizado em redes não confiáveis**: a API key segue no tráfego. O Master tenta iniciar a API HTTPS mesmo que o seu próprio `use_https` seja `false`. Se não existir identidade TLS, a RC3 tenta gerá-la automaticamente; se falhar ou se a identidade existente for inválida, a API HTTPS não deve ser considerada operacional.
 
-Mantém API keys reais, configurações com credenciais e chaves privadas fora do Git. A chave privada da CA deve permanecer no ambiente de emissão.
+A renovação do certificado do Master exige **coordenação prévia dos Slaves**: atualizar os pins de cada Slave para o novo certificado numa janela controlada, com rollback disponível, e testar a autorização depois da troca. Esta revisão não implementa rotação de dois pins; a criação automática de certificados aplica-se à instalação inicial de um Master sem identidade TLS.
+
+### HTTPS da Web UI administrativa
+
+O HTTPS da Web UI é gerido pelo **lighttpd/firmware**, não pela API Lua da porta 8443. Quando suportado no firmware, ativar/configurar HTTPS na administração do equipamento, verificar o certificado apresentado ao browser e atualizar `admin_web_origin` para a origem `https://...` exata (incluindo a porta quando não padrão). A alteração da origem deve ser coordenada com a alteração de protocolo para não bloquear Cards/Logs.
+
+A configuração automática do reverse proxy continua a encaminhar as rotas `/api/v1/badges` e `/api/v1/log` para o socket UNIX local; não configura por si só o listener TLS, certificado ou redirecionamento HTTPS do firmware. Um certificado Web autoassinado **cifra** o tráfego, mas não oferece identidade de servidor verificada sem uma âncora de confiança instalada no cliente. Não considerar a Web UI protegida por TLS apenas porque o backend entre Master e Slave usa HTTPS.
 
 ## Instalação e execução
 
@@ -262,19 +248,19 @@ O serviço gere o processo Lua. Não inicies uma segunda instância de `main.lua
 
 ## Estrutura e geração do package
 
-| Caminho | Conteúdo |
-| --- | --- |
-| `main.lua` | Aplicação Lua. |
-| `manifest.json` | Identificação e versão do package. |
-| `install.json` | Arranque e integração com o Flexa. |
-| `config/sdf.json` | Definição dos campos de configuração. |
+| Caminho               | Conteúdo                                       |
+| --------------------- | ---------------------------------------------- |
+| `main.lua`            | Aplicação Lua.                                 |
+| `manifest.json`       | Identificação e versão do package.             |
+| `install.json`        | Arranque e integração com o Flexa.             |
+| `config/sdf.json`     | Definição dos campos de configuração.          |
 | `config.example.json` | Exemplo de configuração sem credenciais reais. |
-| `config.json` | Configuração local, excluída do Git. |
-| `web_ui/` | Páginas e menu da interface. |
+| `config.json`         | Configuração local, excluída do Git.           |
+| `web_ui/`             | Páginas e menu da interface.                   |
 
-O package deve conter uma configuração inicial sem credenciais reais. Não incluir o `config.json` utilizado nos equipamentos, a base de cartões, chaves privadas ou evidências de testes.
+O ZIP inclui apenas `config.example.json`, com valores ilustrativos; **não inclui** `config.json` de qualquer equipamento. A RC3 ainda necessita de ensaios de atualização para demonstrar como o Flexa preserva os parâmetros locais. Não incluir `config.json` real, base de cartões, chaves privadas ou evidências de testes.
 
-O comando seguinte cria uma pasta temporária, prepara a configuração a partir de `config.example.json` e gera o ZIP com os ficheiros explicitamente selecionados. O `config.json` local do projeto não é alterado.
+O comando seguinte cria uma pasta temporária e gera o ZIP apenas com os ficheiros explicitamente selecionados. O `config.json` local do projeto não é incluído nem alterado.
 
 Antes de gerar uma nova versão, atualizar e rever o `manifest.json`. Não reutilizar uma versão para distribuir conteúdo diferente.
 
@@ -285,7 +271,7 @@ $project = (Get-Location).Path
 $version = (Get-Content .\manifest.json -Raw | ConvertFrom-Json).version
 
 if ([string]::IsNullOrWhiteSpace([string]$version) -or
-    $version -notmatch '^\d+\.\d+\.\d+$') {
+    $version -notmatch '^\d+\.\d+\.\d+(?:-rc\.\d+)?$') {
     throw "Versão inválida no manifest.json."
 }
 
@@ -305,16 +291,17 @@ New-Item -ItemType Directory -Path $buildDir -ErrorAction Stop | Out-Null
 
 try {
     $files = @(
-        "manifest.json",
-        "install.json",
-        "main.lua",
-        "config/sdf.json",
-        "web_ui/cards.html",
-        "web_ui/index.html",
-        "web_ui/logs.html",
-        "web_ui/menu.json",
-        "readme.md"
-    )
+    "manifest.json",
+    "install.json",
+    "main.lua",
+    "config/sdf.json",
+    "lighttpd/access_control_proxy.conf",
+    "web_ui/cards.html",
+    "web_ui/index.html",
+    "web_ui/logs.html",
+    "web_ui/menu.json",
+    "readme.md"
+)
 
     foreach ($relative in $files) {
         $source = Join-Path $project $relative
@@ -327,32 +314,7 @@ try {
         Copy-Item -LiteralPath $source -Destination $destination -ErrorAction Stop
     }
 
-    $initial = Get-Content .\config.example.json -Raw |
-        ConvertFrom-Json -ErrorAction Stop
-
-    $parameters = $initial.AppParam.access_control
-
-    if ($null -eq $parameters) {
-        throw "Estrutura inesperada no config.example.json."
-    }
-
-    $parameters.role = "slave"
-    $parameters.api_key = ""
-
-    $parameters | Add-Member -MemberType NoteProperty `
-        -Name admin_web_origin -Value "" -Force
-
-    $initialJson = $initial | ConvertTo-Json -Depth 20
-
-    [System.IO.File]::WriteAllText(
-        (Join-Path $buildDir "config.json"),
-        $initialJson,
-        [System.Text.UTF8Encoding]::new($false)
-    )
-
-    $archiveFiles = @($files) + @("config.json")
-
-    tar.exe -a -c -f $packagePath -C $buildDir @archiveFiles
+    tar.exe -a -c -f $packagePath -C $buildDir @files
 
     if ($LASTEXITCODE -ne 0) {
         throw "A criação do ZIP falhou. Não distribuir um ficheiro parcial."
@@ -371,9 +333,9 @@ finally {
 }
 ```
 
-O exemplo `config.example.json` deve conter apenas valores demonstrativos, sem segredos. A configuração incluída no ZIP inicia com papel Slave e API key vazia; exige configuração antes da utilização.
+O ficheiro `config.example.json` contém apenas valores demonstrativos, sem segredos, e não equivale à configuração de execução: o instalador/Flexa deve criar ou preservar `config.json` a partir dos parâmetros SDF. Um Slave exige uma API key real, endereço do Master e, com HTTPS, CA pública e fingerprint autenticados antes de poder autorizar acessos.
 
-Os ficheiros devem ficar na raiz do ZIP, sem uma pasta exterior. A regra do lighttpd não é instalada por este comando; seguir a secção de configuração administrativa do Master.
+Os ficheiros devem ficar na raiz do ZIP, sem uma pasta exterior. O comando inclui `lighttpd/access_control_proxy.conf`; no Master, a aplicação candidata tenta gerir automaticamente o ficheiro de configuração ativo após o arranque.
 
 Antes de atualizar um equipamento existente, guardar a sua configuração e confirmar como o instalador Flexa trata o `config.json` incluído no package. Não assumir que os valores anteriores são preservados automaticamente.
 
@@ -381,8 +343,9 @@ Antes de atualizar um equipamento existente, guardar a sua configuração e conf
 
 - Ativar e validar HTTPS para a Web UI administrativa.
 - Validar a instalação do novo ZIP através do Flexa, incluindo o tratamento da configuração existente.
-- A configuração do proxy no Master continua a exigir o procedimento externo ao package descrito neste documento.
+- Confirmar no firmware a instalação/atualização/desativação automática do proxy com rollback e sonda local, incluindo os limites de compatibilidade do lighttpd.
 - Concluir a instalação física definitiva e os testes de aceitação pendentes; os ensaios de bancada não substituem T-185 e T-186.
+- Confirmar funcionamento *fail-closed* e recuperação nas instalações novas: os testes de bancada com `.61` comprovaram recusa por pin incorreto, API key incorreta e timeout, e posterior autorização normal (Relay 1 por 9,94 s).
 - Validação do procedimento de renovação dos certificados no ambiente utilizado.
 - Suporte Wiegand limitado aos formatos e à gama de identificações descritos acima.
 

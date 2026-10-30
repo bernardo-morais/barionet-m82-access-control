@@ -8,6 +8,7 @@
             "master_port": 8080,
             "api_key": "example-secret-key",
             "use_https": false,
+            "tls_master_cert_sha256": "",
 
             "reader1_enabled": true,
             "reader2_enabled": true,

@@ -67,6 +67,24 @@
                         },
                         "default_value": false
                       }
+                    },
+                    {
+                      "c_type": "param",
+                      "c_data": {
+                        "label": "Master TLS certificate SHA-256",
+                        "key": "tls_master_cert_sha256",
+                        "var_type": "string",
+                        "type": "text",
+                        "type_properties": {
+                          "widget": "input",
+                          "regexp": "^([0-9A-Fa-f]{64}|[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){31})?$"
+                        },
+                        "default_value": "",
+                        "required": false,
+                        "placeholder": "64 hex characters (or 32 colon-separated bytes)",
+                        "tooltip": "Required when Use HTTPS is on. Pin the actual Master certificate, not the Slave's local certificate.",
+                        "help": "On the Master, run: openssl x509 -in /mnt/data/access_control/tls/master.crt -noout -fingerprint -sha256. Copy the value after SHA256 Fingerprint=; colons are accepted. Configure this on each Slave before updating from 2.0.4-rc.1."
+                      }
                     }
                   ]
                 },

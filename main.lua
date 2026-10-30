@@ -13,9 +13,6 @@ local TLS_CA_FILE = TLS_DIRECTORY .. "/ca.crt"
 local TLS_CERTIFICATE_FILE = TLS_DIRECTORY .. "/master.crt"
 local TLS_PRIVATE_KEY_FILE = TLS_DIRECTORY .. "/master.key"
 
-local TLS_MASTER_CERT_SHA256 =
-"9c0f741aa9172f2183af57d118c719fe9c6a31d5f97c0270265289bd5d3a9371"
-
 local HTTPS_API_PORT = 8443
 local MAX_HTTP_BODY_BYTES = 64 * 1024
 local MAX_HTTP_LINE_BYTES = 4 * 1024
@@ -29,6 +26,7 @@ local DEFAULT_CONFIG = {
     admin_web_origin = "",
     api_key = "",
     use_https = false,
+    tls_master_cert_sha256 = "",
     reader1_enabled = true,
     reader2_enabled = true,
     door_mode = "secured_both_sides",
@@ -54,19 +52,24 @@ local function load_config()
         config[key] = value
     end
 
-    local file = io.open(CONFIG_FILE, "r")
+    local file, open_error, open_errno = io.open(CONFIG_FILE, "r")
 
     if not file then
-        return config
+        if open_errno == 2 then return config end
+        error("Could not open access control configuration: " ..
+            tostring(open_error), 0)
     end
 
-    local contents = file:read("*a")
-    file:close()
+    local contents, read_error = file:read("*a")
+    local closed, close_error = file:close()
+    if not contents or not closed then
+        error("Could not read access control configuration: " ..
+            tostring(read_error or close_error), 0)
+    end
 
     local ok, decoded = pcall(cjson.decode, contents)
-
     if not ok or type(decoded) ~= "table" then
-        return config
+        error("Invalid access control configuration JSON", 0)
     end
 
     local values = decoded.AppParam
@@ -75,12 +78,33 @@ local function load_config()
         values = values.access_control or values
     end
 
-    if type(values) == "table" then
-        for key, value in pairs(values) do
-            config[key] = value
-        end
+    if type(values) ~= "table" then
+        error("Invalid access control AppParam structure", 0)
+    end
+    for key, value in pairs(values) do
+        config[key] = value
+    end
+    if config.role ~= "master" and config.role ~= "slave" then
+        error("Invalid access control role", 0)
     end
 
+    -- A Slave must authenticate the specific Master certificate in addition
+    -- to verifying its CA. A package must not embed a device-specific pin.
+    -- Accept either 64 hexadecimal digits or an OpenSSL colon-separated
+    -- fingerprint. A missing/invalid pin fails closed before hardware starts.
+    if config.role == "slave" and config.use_https then
+        local fingerprint = config.tls_master_cert_sha256
+        if type(fingerprint) ~= "string" then
+            error("Slave HTTPS requires tls_master_cert_sha256", 0)
+        end
+        fingerprint = fingerprint:gsub(":", ""):lower()
+        if #fingerprint ~= 64 or fingerprint:find("[^0-9a-f]") then
+            error(
+                "Slave HTTPS requires a valid 64-digit " ..
+                "tls_master_cert_sha256 fingerprint", 0)
+        end
+        config.tls_master_cert_sha256 = fingerprint
+    end
     return config
 end
 
@@ -116,6 +140,1100 @@ local function log(message)
     -- Barionet Flexa LOGS tab.
     local safe_message = tostring(message):gsub("'", "'\\''")
     os.execute("logger -t ACCESS_CONTROL '" .. safe_message .. "'")
+end
+
+
+-- Administrative proxy manager for the supported Flexa firmware.
+-- Only the single firmware-owned proxy.conf include is modified.
+local PROXY_SOURCE = "lighttpd/access_control_proxy.conf"
+local PROXY_DEST = "/etc/lighttpd/conf.d/proxy.conf"
+local PROXY_STAGE = "/etc/lighttpd/conf.d/.access_control_proxy.pending"
+local PROXY_BACKUP = "/etc/lighttpd/conf.d/.access_control_proxy.backup"
+-- Never write directly to the recoverable backup. This temporary is
+-- recognizable as uncommitted data and cannot be used for rollback.
+local PROXY_BACKUP_WRITING =
+    "/etc/lighttpd/conf.d/.access_control_proxy.backup.writing"
+local PROXY_DIR = "/etc/lighttpd/conf.d"
+local PROXY_MARKER = "# ACCESS_CONTROL_FLEXA_MANAGED_PROXY_V2"
+local PROXY_PROBE_PATH = "/__access_control_probe_v204"
+local ADMIN_PROXY_READY = false
+
+local function proxy_read(path)
+    local fd, err, errno = io.open(path, "rb")
+    if not fd then return nil, err, errno end
+    local data, read_err = fd:read("*a")
+    local closed, close_err = fd:close()
+    if not data then return nil, read_err end
+    if not closed then return nil, close_err end
+    return data
+end
+
+local function proxy_missing(error, errno)
+    return errno == 2 or
+        (type(error) == "string" and error:match("^ENOENT:")) ~= nil
+end
+
+local function proxy_info(path)
+    local info, err = uv.fs_lstat(path)
+    if not info then
+        if proxy_missing(err) then return false end
+        return nil, tostring(err)
+    end
+    if info.type ~= "file" or info.uid ~= 0 then
+        return nil, "Unsafe file object: " .. path
+    end
+    return info
+end
+
+local function proxy_sync_dir()
+    local fd, err = uv.fs_open(PROXY_DIR, "r", 0)
+    if not fd then return nil, err end
+    local synced, sync_err = uv.fs_fsync(fd)
+    local closed, close_err = uv.fs_close(fd)
+    if not synced or not closed then
+        return nil, sync_err or close_err
+    end
+    return true
+end
+
+local function proxy_write_exclusive(path, contents, mode, gid)
+    local fd, err = uv.fs_open(path, "wx", tonumber("600", 8))
+    if not fd then return nil, err end
+    local n, write_err = 0, nil
+    if #contents > 0 then
+        n, write_err = uv.fs_write(fd, contents, 0)
+    end
+    local chmod_ok, chmod_err = uv.fs_fchmod(fd, mode)
+    local chown_ok, chown_err = true, nil
+    if gid ~= nil then
+        chown_ok, chown_err = uv.fs_fchown(fd, 0, gid)
+    end
+    local sync_ok, sync_err = uv.fs_fsync(fd)
+    local close_ok, close_err = uv.fs_close(fd)
+    if n and n == #contents and chmod_ok and chown_ok and
+        sync_ok and close_ok then
+        return true
+    end
+    -- Only remove a file created exclusively by this call. Never remove
+    -- a pre-existing path after an exclusive-open failure.
+    local removed, remove_err = uv.fs_unlink(path)
+    local failure = tostring(write_err or chmod_err or chown_err or
+        sync_err or close_err or "incomplete write")
+    if not removed then
+        failure = failure .. "; cannot remove incomplete file: " ..
+            tostring(remove_err)
+    end
+    return nil, failure
+end
+
+-- Recover an interrupted write of the *temporary* backup, never the
+-- committed backup. The reserved path must still be a root-owned regular
+-- file inside the trusted configuration directory.
+local function proxy_cleanup_uncommitted_backup()
+    local info, err = proxy_info(PROXY_BACKUP_WRITING)
+    if info == nil then return nil, err end
+    if not info then return true end
+    -- An interrupted exclusive write may stop before or after fchmod,
+    -- so the mode here is not stable. Trust the reserved filename only
+    -- after verifying the parent directory is root-owned and not
+    -- writable by another user (proxy_manage does this first).
+    local removed, remove_err = uv.fs_unlink(PROXY_BACKUP_WRITING)
+    if not removed then return nil, remove_err end
+    return proxy_sync_dir()
+end
+
+local function proxy_normalize(s)
+    return (s:gsub("\r\n", "\n"):gsub("\r", "\n"):
+        gsub("^\n+", ""):gsub("\n+$", ""))
+end
+
+-- This is the exact manually-installed 2.0.3 configuration.
+local PROXY_LEGACY = [[
+$HTTP["url"] =~ "^/api/v1/(badges(/(download|update|delete))?|log(/download)?)$" {
+    auth.require = (
+        "/" => (
+            "method" => "digest",
+            "realm" => "Barix Login",
+            "require" => "user=admin"
+        )
+    )
+
+    proxy.server = (
+        "" => (
+            (
+                "host" => "/var/run/access_control_admin/admin.sock"
+            )
+        )
+    )
+}
+]]
+
+local function proxy_classify(contents, packaged)
+    if contents == nil then return "missing" end
+    if proxy_normalize(contents) == "" then return "empty" end
+    if proxy_normalize(contents) == proxy_normalize(packaged) then
+        return "identical"
+    end
+    if proxy_normalize(contents) == proxy_normalize(PROXY_LEGACY) then
+        return "legacy"
+    end
+    local head = proxy_normalize(contents):match("^([^\n]*)")
+    if head == PROXY_MARKER or
+        head == "# ACCESS_CONTROL_FLEXA_MANAGED_PROXY_V1" then
+        return "managed_old"
+    end
+    return "external"
+end
+
+local function proxy_check_prerequisites()
+    local cfg = proxy_read("/etc/lighttpd/modules.conf")
+    if not cfg then return nil, "Cannot read modules.conf" end
+    cfg = cfg:gsub("#[^\r\n]*", "")
+    for _, token in ipairs({
+        '"mod_auth"', '"mod_proxy"',
+        'include "conf.d/proxy.conf"',
+        'auth.backend = "htdigest"',
+        'auth.backend.htdigest.userfile = "/barix/local/etc/.passwd"'
+    }) do
+        if not cfg:find(token, 1, true) then
+            return nil, "Missing firmware lighttpd setting: " .. token
+        end
+    end
+    local pw = proxy_read("/barix/local/etc/.passwd")
+    if not pw then return nil, "Digest database unavailable" end
+    local admin = false
+    for line in pw:gmatch("[^\r\n]+") do
+        local hash = line:match("^admin:Barix Login:([0-9a-fA-F]+)$")
+        if hash and #hash == 32 then admin = true end
+    end
+    if not admin then return nil, "Digest admin credential missing" end
+    local pid_text = proxy_read("/var/run/lighttpd.pid")
+    local pid = pid_text and tonumber(pid_text:match("^%s*(%d+)%s*$"))
+    if not pid or pid < 2 or pid % 1 ~= 0 then
+        return nil, "Invalid lighttpd PID"
+    end
+    local comm = proxy_read("/proc/" .. pid .. "/comm")
+    if not comm or comm:gsub("%s+$", "") ~= "lighttpd" then
+        return nil, "lighttpd PID does not match process"
+    end
+    return pid
+end
+
+-- Role changes must be able to disable a managed proxy even when
+-- the administrative Digest credential has been removed.
+local function proxy_running_pid()
+    local pid_text = proxy_read("/var/run/lighttpd.pid")
+    local pid = pid_text and tonumber(pid_text:match("^%s*(%d+)%s*$"))
+    if not pid or pid < 2 or pid % 1 ~= 0 then
+        return nil, "Invalid lighttpd PID"
+    end
+    local comm = proxy_read("/proc/" .. pid .. "/comm")
+    if not comm or comm:gsub("%s+$", "") ~= "lighttpd" then
+        return nil, "lighttpd PID does not match process"
+    end
+    return pid
+end
+
+local function proxy_reload(pid)
+    local result = os.execute("kill -USR1 " .. tostring(pid))
+    return result == true or result == 0
+end
+
+local function proxy_validate_full()
+    local result = os.execute(
+        "/usr/sbin/lighttpd -tt -f /etc/lighttpd/lighttpd.conf")
+    return result == true or result == 0
+end
+
+-- A backup always exists during replacement. If proxy.conf originally
+-- did not exist, the backup is an empty, valid firmware include.
+local function proxy_recover(packaged)
+    local cleared, clear_err = proxy_cleanup_uncommitted_backup()
+    if not cleared then return nil, clear_err end
+    local backup_info, info_err = proxy_info(PROXY_BACKUP)
+    if backup_info == nil then return nil, info_err end
+    if not backup_info then return true, false end
+    local old, old_err = proxy_read(PROXY_BACKUP)
+    if old == nil then return nil, old_err end
+    local dest_info, dest_err = proxy_info(PROXY_DEST)
+    if dest_info == nil then return nil, dest_err end
+    local current = dest_info and proxy_read(PROXY_DEST) or nil
+    if dest_info and current == nil then
+        return nil, "Cannot read active proxy during recovery"
+    end
+    if current == old then
+        local ok, err = uv.fs_unlink(PROXY_BACKUP)
+        if not ok then return nil, err end
+        local synced, sync_err = proxy_sync_dir()
+        if not synced then return nil, sync_err end
+        return true, false
+    end
+    local kind = proxy_classify(current, packaged)
+    if kind ~= "identical" and kind ~= "managed_old" and
+        kind ~= "missing" then
+        return nil, "Backup conflict; active proxy not recognized"
+    end
+    local ok, err = uv.fs_rename(PROXY_BACKUP, PROXY_DEST)
+    if not ok then return nil, err end
+    local synced, sync_err = proxy_sync_dir()
+    if not synced then return nil, sync_err end
+    log("Administrative proxy: interrupted transaction restored")
+    return true, true
+end
+
+-- Used before requesting a reload. The old configuration remains in
+-- memory until lighttpd receives its signal.
+local function proxy_install(contents, packaged)
+    local dest_info, dest_err = proxy_info(PROXY_DEST)
+    if dest_info == nil then return nil, dest_err end
+    local old = dest_info and proxy_read(PROXY_DEST) or ""
+    if old == nil then return nil, "Cannot preserve active proxy" end
+    local kind = proxy_classify(dest_info and old or nil, packaged)
+    if kind == "external" or kind == "legacy" then
+        return nil, "Refusing to modify unmanaged proxy"
+    end
+    local stage_info, stage_err = proxy_info(PROXY_STAGE)
+    if stage_info == nil then return nil, stage_err end
+    if stage_info then
+        local previous = proxy_read(PROXY_STAGE)
+        if previous == nil then return nil, "Unreadable stale stage" end
+        if previous ~= contents then
+            -- Remove only recognizable truncated writes of our own file.
+            local truncated_ours = #contents > 0 and
+                contents:sub(1, #previous) == previous
+            local recognized_old = previous:match(
+                "^# ACCESS_CONTROL_FLEXA_MANAGED_PROXY_V1") ~= nil or
+                previous:match(
+                "^# ACCESS_CONTROL_FLEXA_MANAGED_PROXY_V2") ~= nil
+            if previous ~= "" and not truncated_ours and
+                not recognized_old then
+                return nil, "Unknown staged configuration; review required"
+            end
+            local ok, err = uv.fs_unlink(PROXY_STAGE)
+            if not ok then return nil, err end
+            stage_info = false
+        end
+    end
+    if not stage_info then
+        local ok, err = proxy_write_exclusive(
+            PROXY_STAGE, contents, tonumber("644", 8))
+        if not ok then return nil, "Stage creation failed: " .. tostring(err) end
+    end
+    local staged_meta, staged_err = proxy_info(PROXY_STAGE)
+    if not staged_meta then return nil, staged_err or "Stage disappeared" end
+    if staged_meta.mode % 512 ~= tonumber("644", 8) then
+        local fixed, fix_err = uv.fs_chmod(PROXY_STAGE, tonumber("644", 8))
+        if not fixed then return nil, fix_err end
+        local syncfd, open_err = uv.fs_open(PROXY_STAGE, "r", 0)
+        if not syncfd then return nil, open_err end
+        local synced, sync_err = uv.fs_fsync(syncfd)
+        uv.fs_close(syncfd)
+        if not synced then return nil, sync_err end
+    end
+    local backup_info, backup_err = proxy_info(PROXY_BACKUP)
+    if backup_info == nil then return nil, backup_err end
+    if backup_info then return nil, "Unresolved proxy backup" end
+    local cleared, clear_err = proxy_cleanup_uncommitted_backup()
+    if not cleared then return nil, clear_err end
+    local old_mode = dest_info and dest_info.mode % 512 or tonumber("644", 8)
+    local old_gid = dest_info and dest_info.gid or 0
+    -- Write, fsync and close the full backup before it becomes the
+    -- recoverable committed backup. A crash mid-write leaves only .writing.
+    local saved, save_err = proxy_write_exclusive(
+        PROXY_BACKUP_WRITING, old, old_mode, old_gid)
+    if not saved then return nil, "Backup creation failed: " .. tostring(save_err) end
+    local synced, sync_err = proxy_sync_dir()
+    if not synced then return nil, "Cannot synchronize backup: " .. tostring(sync_err) end
+    local current = dest_info and proxy_read(PROXY_DEST) or nil
+    if current ~= (dest_info and old or nil) then
+        return nil, "Proxy changed during installation"
+    end
+    local backed, backed_err = uv.fs_rename(PROXY_BACKUP_WRITING, PROXY_BACKUP)
+    if not backed then return nil, "Cannot commit backup: " .. tostring(backed_err) end
+    local backup_durable, backup_sync_err = proxy_sync_dir()
+    if not backup_durable then
+        return nil, "Cannot synchronize committed backup: " ..
+            tostring(backup_sync_err)
+    end
+    local ok, err = uv.fs_rename(PROXY_STAGE, PROXY_DEST)
+    if not ok then return nil, "Atomic proxy replacement failed: " .. tostring(err) end
+    local durable, durable_err = proxy_sync_dir()
+    if not durable then return nil, "Cannot synchronize proxy: " .. tostring(durable_err) end
+    if not proxy_validate_full() then
+        return nil, "Full firmware lighttpd configuration rejected"
+    end
+    return true
+end
+
+local function proxy_finalize()
+    local removed, err = uv.fs_unlink(PROXY_BACKUP)
+    if not removed then return nil, err end
+    return proxy_sync_dir()
+end
+
+-- Capture a bounded child response without passing credentials in argv.
+-- Used only by the loopback readiness probe, never by card authorizations.
+local function proxy_capture(command, args, input, callback)
+    local out = uv.new_pipe(false)
+    local incoming = input and uv.new_pipe(false) or nil
+    local timer = uv.new_timer()
+    if not out or (input and not incoming) or not timer then
+        if out then out:close() end
+        if incoming then incoming:close() end
+        if timer then timer:close() end
+        return callback(nil, "Cannot allocate probe process handles")
+    end
+    local parts, size = {}, 0
+    local exited, eof, done, failed = false, false, false, nil
+    local exit_code = -1
+    local proc
+    local function finish()
+        if done or not exited or not eof then return end
+        done = true
+        timer:stop()
+        timer:close()
+        out:close()
+        if incoming and not incoming:is_closing() then incoming:close() end
+        if failed then return callback(nil, failed) end
+        if exit_code ~= 0 then
+            return callback(nil, "Probe process exit=" .. tostring(exit_code))
+        end
+        callback(table.concat(parts))
+    end
+    proc = uv.spawn(command, {args = args, stdio = {incoming, out, nil}},
+        function(code)
+            exited, exit_code = true, code
+            proc:close()
+            finish()
+        end)
+    if not proc then
+        timer:close()
+        out:close()
+        if incoming then incoming:close() end
+        return callback(nil, "Cannot start probe process: " .. command)
+    end
+    local started = timer:start(7000, 0, function()
+        failed = "Probe process timed out"
+        if not exited then proc:kill("sigkill") end
+    end)
+    if not started then
+        failed = "Cannot start probe timeout"
+        proc:kill("sigkill")
+    end
+    out:read_start(function(err, chunk)
+        if err then failed = "Probe output read error" end
+        if chunk then
+            size = size + #chunk
+            if size > 16384 then
+                failed = "Probe output exceeds limit"
+                if not exited then proc:kill("sigkill") end
+            else
+                parts[#parts + 1] = chunk
+            end
+        else
+            eof = true
+            finish()
+        end
+    end)
+    if incoming then
+        local request = incoming:write(input, function(err)
+            if err then failed = "Probe input write error" end
+            if not incoming:is_closing() then
+                incoming:shutdown(function()
+                    if not incoming:is_closing() then incoming:close() end
+                end)
+            end
+        end)
+        if not request then
+            failed = "Cannot write probe input"
+            incoming:close()
+            if not exited then proc:kill("sigkill") end
+        end
+    end
+end
+
+local function proxy_md5(value, callback)
+    -- MD5 is the existing firmware Digest algorithm, not a TLS algorithm.
+    -- The HA1-derived material goes through stdin, never a shell or argv.
+    proxy_capture("/usr/bin/openssl", {"dgst", "-md5"}, value,
+        function(output, err)
+            if not output then return callback(nil, err) end
+            local hash = output:match("([0-9a-fA-F]+)%s*$")
+            if not hash or #hash ~= 32 then
+                return callback(nil, "Unsupported OpenSSL MD5 response")
+            end
+            callback(hash:lower())
+        end)
+end
+
+local function proxy_digest_challenge(headers)
+    local challenge
+    for line in headers:gmatch("[^\r\n]+") do
+        local name, value = line:match("^([^:]+):%s*(.*)$")
+        if name and name:lower() == "www-authenticate" and
+            value:sub(1, 7):lower() == "digest " then
+            if challenge then return nil, "Multiple Digest challenges unsupported" end
+            challenge = value:sub(8)
+        end
+    end
+    if not challenge then return nil, "HTTP 401 without Digest challenge" end
+    local fields = {}
+    local function add(key, value)
+        key = key:lower()
+        if fields[key] ~= nil then return false end
+        fields[key] = value
+        return true
+    end
+    -- Parse only the challenge syntax supported by this firmware. Reject
+    -- escapes, duplicate fields and unexpected syntax instead of guessing.
+    local rest = challenge
+    while rest:match("%S") do
+        rest = rest:gsub("^%s+", "")
+        local key, value, tail = rest:match('^([%w_-]+)%s*=%s*"([^"\\]*)"(.*)$')
+        if not key then
+            key, value, tail = rest:match('^([%w_-]+)%s*=%s*([^,%s"\\]+)(.*)$')
+        end
+        if not key or not add(key, value) then
+            return nil, "Unsupported Digest challenge syntax"
+        end
+        if tail:match("^%s*$") then break end
+        rest = tail:match("^%s*,%s*(.+)$")
+        if not rest then return nil, "Malformed Digest challenge" end
+    end
+    if fields.realm ~= "Barix Login" or
+        (fields.algorithm or "MD5"):upper() ~= "MD5" then
+        return nil, "Unsupported Digest realm or algorithm"
+    end
+    local auth = false
+    for qop in (fields.qop or ""):gmatch("[^,%s]+") do
+        if qop == "auth" then auth = true end
+    end
+    if not auth or fields.userhash == "true" then
+        return nil, "Unsupported Digest qop or userhash"
+    end
+    for _, key in ipairs({"nonce", "opaque"}) do
+        local value = fields[key]
+        if (key == "nonce" and (not value or value == "")) or
+            (value and (#value > 512 or value:find('[%z\1-\31\127"\\]'))) then
+            return nil, "Invalid Digest challenge value"
+        end
+    end
+    return fields
+end
+
+local function proxy_probe(on_complete)
+    local random = io.open("/dev/urandom", "rb")
+    if not random then return on_complete(false, "Random source unavailable") end
+    local data = random:read(16)
+    random:close()
+    if not data or #data ~= 16 then
+        return on_complete(false, "Cannot generate probe challenge")
+    end
+    local bytes = {}
+    for i = 1, #data do bytes[#bytes + 1] = string.format("%02x", data:byte(i)) end
+    local hex = table.concat(bytes)
+    local uri = PROXY_PROBE_PATH .. "?c=" .. hex
+    local expected = "ACCESS_CONTROL_PROBE_V204:" .. hex
+    local function request(authorization, callback)
+        local args = {
+            "--disable", "--noproxy", "*", "--silent", "--show-error",
+            "--connect-timeout", "2", "--max-time", "5", "--include",
+            "--write-out", "\nAC204_HTTP_STATUS:%{http_code}"
+        }
+        if authorization then
+            args[#args + 1] = "--header"
+            args[#args + 1] = "@-"
+        end
+        -- Never follow redirects or send authentication outside loopback.
+        args[#args + 1] = "http://127.0.0.1" .. uri
+        proxy_capture("/usr/bin/curl", args,
+            authorization and (authorization .. "\n") or nil,
+            function(output, err)
+                if not output then return callback(nil, nil, nil, err) end
+                local code = output:match("\nAC204_HTTP_STATUS:(%d%d%d)$")
+                local raw = output:gsub("\nAC204_HTTP_STATUS:%d%d%d$", "")
+                local headers, body = raw:match("^(.-)\r\n\r\n(.*)$")
+                if not code or not headers then
+                    return callback(nil, nil, nil, "Malformed probe HTTP response")
+                end
+                callback(tonumber(code), headers, body)
+            end)
+    end
+    local function verify(code, headers, body, err)
+        if not code then return on_complete(false, err) end
+        if code ~= 200 then
+            return on_complete(false, "Probe HTTP " .. tostring(code))
+        end
+        if body ~= expected then
+            return on_complete(false, "Probe HTTP 200 with unexpected body")
+        end
+        on_complete(true)
+    end
+    request(nil, function(code, headers, body, err)
+        if code ~= 401 then return verify(code, headers, body, err) end
+        local challenge, parse_error = proxy_digest_challenge(headers)
+        if not challenge then return on_complete(false, parse_error) end
+        local credentials = proxy_read("/barix/local/etc/.passwd")
+        local ha1
+        for line in (credentials or ""):gmatch("[^\r\n]+") do
+            local hash = line:match("^admin:Barix Login:([0-9a-fA-F]+)$")
+            if hash and #hash == 32 then
+                if ha1 then return on_complete(false, "Ambiguous Digest admin credential") end
+                ha1 = hash:lower()
+            end
+        end
+        credentials = nil
+        if not ha1 then return on_complete(false, "Digest admin credential unavailable") end
+        proxy_md5("GET:" .. uri, function(ha2, hash_error)
+            if not ha2 then return on_complete(false, hash_error) end
+            local material = ha1 .. ":" .. challenge.nonce ..
+                ":00000001:" .. hex .. ":auth:" .. ha2
+            ha1 = nil
+            proxy_md5(material, function(response, response_error)
+                if not response then return on_complete(false, response_error) end
+                local header = 'Authorization: Digest username="admin", realm="Barix Login", ' ..
+                    'nonce="' .. challenge.nonce .. '", uri="' .. uri .. '", ' ..
+                    'algorithm=MD5, qop=auth, nc=00000001, cnonce="' .. hex .. '", ' ..
+                    'response="' .. response .. '"'
+                if challenge.opaque then
+                    header = header .. ', opaque="' .. challenge.opaque .. '"'
+                end
+                request(header, verify)
+            end)
+        end)
+    end)
+end
+
+
+local function proxy_manage(admin_socket_running)
+    ADMIN_PROXY_READY = false
+    local dir_info, dir_err = uv.fs_lstat(PROXY_DIR)
+    if not dir_info or dir_info.type ~= "directory" or
+        dir_info.uid ~= 0 then
+        log("Administrative proxy: unsafe configuration directory: " ..
+            tostring(dir_err))
+        return
+    end
+    local dir_mode = dir_info.mode % 512
+    if math.floor(dir_mode / 16) % 2 ~= 0 or
+        math.floor(dir_mode / 2) % 2 ~= 0 then
+        log("Administrative proxy: configuration directory is writable " ..
+            "by non-root users")
+        return
+    end
+    local desired = CONFIG.role == "master" and admin_socket_running and
+        type(CONFIG.admin_web_origin) == "string" and
+        CONFIG.admin_web_origin:match("^https?://[^/%s?#@]+$") ~= nil
+    for _, name in ipairs({
+        "fs_lstat", "fs_open", "fs_write", "fs_fchmod",
+        "fs_fchown", "fs_fsync", "fs_close", "fs_rename",
+        "fs_unlink", "fs_chmod"
+    }) do
+        if type(uv[name]) ~= "function" then
+            log("Administrative proxy: missing luv capability: " .. name)
+            return
+        end
+    end
+    local packaged, source_err = proxy_read(PROXY_SOURCE)
+    if not packaged or packaged:match("^([^\r\n]*)") ~= PROXY_MARKER then
+        log("Administrative proxy: packaged configuration invalid: " ..
+            tostring(source_err))
+        return
+    end
+    local recovered, recovery_result = proxy_recover(packaged)
+    if not recovered then
+        log("Administrative proxy recovery failed: " .. tostring(recovery_result))
+        return
+    end
+    local dest_info, dest_err = proxy_info(PROXY_DEST)
+    if dest_info == nil then
+        log("Administrative proxy: " .. tostring(dest_err))
+        return
+    end
+    local installed = dest_info and proxy_read(PROXY_DEST) or nil
+    if dest_info and installed == nil then
+        log("Administrative proxy: cannot read active configuration")
+        return
+    end
+    local kind = proxy_classify(installed, packaged)
+    if recovery_result then
+        local restore_pid, restore_err = proxy_running_pid()
+        if not restore_pid or not proxy_reload(restore_pid) then
+            log("Administrative proxy: recovery reload failed: " ..
+                tostring(restore_err))
+            return
+        end
+    end
+    if not desired then
+        if kind == "identical" or kind == "managed_old" then
+            local ok, err = proxy_install("", packaged)
+            if not ok then
+                log("Administrative proxy deactivation failed: " .. tostring(err))
+                return
+            end
+            local pid, pid_err = proxy_running_pid()
+            if not pid or not proxy_reload(pid) then
+                log("Administrative proxy: deactivation reload unavailable: " ..
+                    tostring(pid_err))
+                return
+            end
+            -- This process never starts an administrative socket as a
+            -- Slave. A lighttpd reload is requested, but the absence of a
+            -- reachable backend does not prove the running configuration
+            -- has switched. Preserve an auditable warning.
+            local cleaned, clean_err = proxy_finalize()
+            if not cleaned then
+                log("Administrative proxy: backup cleanup failed: " ..
+                    tostring(clean_err))
+                return
+            end
+            log("Administrative proxy: managed rule disabled on disk; " ..
+                "lighttpd reload requested")
+        elseif kind == "legacy" then
+            log("Administrative proxy: manual legacy rule preserved")
+        end
+        return
+    end
+    if type(CONFIG.api_key) ~= "string" or
+        not CONFIG.api_key:match("%S") or
+        CONFIG.api_key == "example-secret-key" then
+        log("Administrative proxy: valid API key must be configured")
+        return
+    end
+    local pid, pid_err = proxy_check_prerequisites()
+    if not pid then
+        log("Administrative proxy: prerequisites failed: " .. tostring(pid_err))
+        return
+    end
+    if kind ~= "missing" and not proxy_validate_full() then
+        log("Administrative proxy: current firmware configuration invalid")
+        return
+    end
+    if kind == "legacy" then
+        -- Exact 2.0.3 rule is preserved, not adopted as a managed rule.
+        -- This legacy configuration has no probe endpoint. Validated
+        -- firmware configuration + Digest prereqs are required, but an
+        -- authenticated browser acceptance test is still necessary.
+        ADMIN_PROXY_READY = true
+        log("Administrative proxy: legacy rule preserved; browser acceptance test required")
+        return
+    end
+    if kind == "external" then
+        log("Administrative proxy: refusing external configuration")
+        return
+    end
+    local replaced = false
+    if kind ~= "identical" then
+        local installed_ok, installed_err = proxy_install(packaged, packaged)
+        if not installed_ok then
+            log("Administrative proxy install failed: " .. tostring(installed_err))
+            local restored, restore_err = proxy_recover(packaged)
+            if restored then proxy_reload(pid) else
+                log("Administrative proxy recovery failed: " ..
+                    tostring(restore_err))
+            end
+            return
+        end
+        replaced = true
+        if not proxy_reload(pid) then
+            log("Administrative proxy: lighttpd reload signal failed")
+            local restored, restore_err = proxy_recover(packaged)
+            if restored then proxy_reload(pid) else
+                log("Administrative proxy recovery failed: " ..
+                    tostring(restore_err))
+            end
+            return
+        end
+    end
+    local function verified(ok, reason)
+        if not ok then
+            log("Administrative proxy: live probe failed: " .. tostring(reason))
+            if replaced then
+                local restored, restore_err = proxy_recover(packaged)
+                if restored then proxy_reload(pid) else
+                    log("Administrative proxy recovery failed: " ..
+                        tostring(restore_err))
+                end
+            end
+            return
+        end
+        if replaced then
+            local cleaned, clean_err = proxy_finalize()
+            if not cleaned then
+                log("Administrative proxy backup cleanup failed: " ..
+                    tostring(clean_err))
+                return
+            end
+        end
+        ADMIN_PROXY_READY = true
+        log("Administrative proxy: active and verified")
+    end
+    local attempts = 0
+    local reloaded_existing = false
+    local function attempt_probe()
+        attempts = attempts + 1
+        proxy_probe(function(ok, reason)
+            if ok then return verified(true) end
+            if not replaced and attempts == 2 and not reloaded_existing then
+                -- Disk and active lighttpd generation can differ after a
+                -- crash between rename and reload. Retry one controlled
+                -- reload; a successful signal alone never enables admin.
+                reloaded_existing = true
+                if not proxy_reload(pid) then
+                    return verified(false, "Cannot reload existing proxy")
+                end
+            end
+            if attempts >= 4 then return verified(false, reason) end
+            local retry, create_err = uv.new_timer()
+            if not retry then
+                return verified(false, "Cannot allocate probe timer: " ..
+                    tostring(create_err))
+            end
+            local started, timer_err = retry:start(500, 0, function()
+                retry:stop()
+                retry:close()
+                attempt_probe()
+            end)
+            if not started then
+                retry:close()
+                return verified(false, "Probe timer failed: " ..
+                    tostring(timer_err))
+            end
+        end)
+    end
+    attempt_probe()
+end
+
+
+-- ------------------------------------------------------------------
+-- MASTER TLS FIRST-INSTALL PROVISIONING (v2.0.4 candidate)
+-- New identities are built privately, verified and published atomically.
+-- Existing identities are never rotated or overwritten automatically.
+-- ------------------------------------------------------------------
+local TLS_PARENT = "/mnt/data/access_control"
+local TLS_STAGE = TLS_DIRECTORY .. ".creating"
+local TLS_OPENSSL = "/usr/bin/openssl"
+local TLS_STAGE_NAMES = {
+    "ca.key", "ca.crt", "master.key", "master.csr", "master.crt",
+    "ca.srl", "req.cnf", "server_ext.cnf"
+}
+
+local function tls_path_info(path)
+    local info, err = uv.fs_lstat(path)
+    if info then return info end
+    if type(err) == "string" and err:match("^ENOENT:") then
+        return false
+    end
+    return nil, tostring(err)
+end
+
+local function tls_safe_directory(path)
+    local info, err = tls_path_info(path)
+    if not info then return nil, err or "directory missing" end
+    if info.type ~= "directory" or info.uid ~= 0 then
+        return nil, "unsafe TLS directory: " .. path
+    end
+    local mode = info.mode % 512
+    if math.floor(mode / 16) % 2 ~= 0 or
+        math.floor(mode / 2) % 2 ~= 0 then
+        return nil, "TLS directory writable by non-root users: " .. path
+    end
+    return true
+end
+
+local function tls_check_regular(path, private)
+    local info, err = tls_path_info(path)
+    if not info then return nil, err or "missing TLS file: " .. path end
+    if info.type ~= "file" or info.uid ~= 0 then
+        return nil, "unsafe TLS file: " .. path
+    end
+    local mode = info.mode % 512
+    if math.floor(mode / 16) % 2 ~= 0 or
+        math.floor(mode / 2) % 2 ~= 0 or
+        (private and mode % 64 ~= 0) then
+        return nil, "unsafe TLS file permissions: " .. path
+    end
+    return true
+end
+
+local function tls_sync_directory(path)
+    local fd, err = uv.fs_open(path, "r", 0)
+    if not fd then return nil, err end
+    local ok, sync_err = uv.fs_fsync(fd)
+    local closed, close_err = uv.fs_close(fd)
+    if not ok or not closed then return nil, sync_err or close_err end
+    return true
+end
+
+local function tls_write_exclusive(path, data)
+    local fd, err = uv.fs_open(path, "wx", tonumber("600", 8))
+    if not fd then return nil, err end
+    local written, write_err = uv.fs_write(fd, data, 0)
+    local synced, sync_err = uv.fs_fsync(fd)
+    local closed, close_err = uv.fs_close(fd)
+    if written ~= #data or not synced or not closed then
+        return nil, write_err or sync_err or close_err or "short TLS write"
+    end
+    return true
+end
+
+-- Clean only known temporary files inside our root-owned private staging
+-- directory. Unknown entries or non-regular objects stop recovery.
+local function tls_cleanup_stage()
+    local stage, err = tls_path_info(TLS_STAGE)
+    if stage == nil then return nil, err end
+    if not stage then return true end
+    local safe, safe_err = tls_safe_directory(TLS_STAGE)
+    if not safe then return nil, safe_err end
+    for _, name in ipairs(TLS_STAGE_NAMES) do
+        local path = TLS_STAGE .. "/" .. name
+        local info, info_err = tls_path_info(path)
+        if info == nil then return nil, info_err end
+        if info then
+            if info.type ~= "file" or info.uid ~= 0 then
+                return nil, "unrecognized TLS staging object: " .. path
+            end
+            local deleted, delete_err = uv.fs_unlink(path)
+            if not deleted then return nil, delete_err end
+        end
+    end
+    -- rmdir fails closed if staging contains anything unexpected.
+    local removed, remove_err = uv.fs_rmdir(TLS_STAGE)
+    if not removed then return nil, "cannot clear TLS staging: " .. tostring(remove_err) end
+    return tls_sync_directory(TLS_PARENT)
+end
+
+local function tls_get_device_ips()
+    if type(uv.interface_addresses) ~= "function" then
+        return nil, "interface_addresses unavailable"
+    end
+    local interfaces, err = uv.interface_addresses()
+    if not interfaces then return nil, tostring(err) end
+    local ips, seen = {}, {}
+    for _, addresses in pairs(interfaces) do
+        for _, item in ipairs(addresses) do
+            local ip = item.ip
+            if item.internal == false and type(ip) == "string" and
+                ip:match("^%d+%.%d+%.%d+%.%d+$") then
+                local count, valid = 0, true
+                for number in ip:gmatch("%d+") do
+                    count = count + 1
+                    if tonumber(number) > 255 then valid = false end
+                end
+                if valid and count == 4 and not seen[ip] then
+                    ips[#ips + 1] = ip
+                    seen[ip] = true
+                end
+            end
+        end
+    end
+    table.sort(ips)
+    if #ips == 0 then return nil, "no non-loopback IPv4 address" end
+    return ips
+end
+
+-- No shell is involved: OpenSSL receives an explicit argv. It runs in a
+-- child process so RSA key generation cannot block door/reader callbacks.
+local function tls_openssl(args, on_complete)
+    local finished, timed_out = false, false
+    local process, timer
+    process = uv.spawn(TLS_OPENSSL, {
+        args = args,
+        stdio = {nil, nil, nil}
+    }, function(exit_code, signal)
+        if finished then return end
+        finished = true
+        if timer then timer:stop(); timer:close() end
+        process:close()
+        on_complete(not timed_out and exit_code == 0,
+            timed_out and "OpenSSL deadline exceeded" or
+            (exit_code ~= 0 and "OpenSSL command failed" or nil))
+    end)
+    if not process then
+        return on_complete(false, "cannot start " .. TLS_OPENSSL)
+    end
+    timer = uv.new_timer()
+    if not timer then
+        timed_out = true
+        process:kill(9)
+        return -- on_complete runs in the process exit callback
+    end
+    local started = timer:start(60000, 0, function()
+        timed_out = true
+        process:kill(9)
+    end)
+    if not started then
+        timed_out = true
+        process:kill(9)
+    end
+end
+
+local function tls_check_new_files(directory)
+    for _, entry in ipairs({
+        {"ca.key", true}, {"ca.crt", false},
+        {"master.key", true}, {"master.crt", false}
+    }) do
+        local path = directory .. "/" .. entry[1]
+        local safe, err = tls_check_regular(path, entry[2])
+        if not safe then return nil, err end
+        local fd, open_err = uv.fs_open(path, "r", 0)
+        if not fd then return nil, open_err end
+        local synced, sync_err = uv.fs_fsync(fd)
+        local closed, close_err = uv.fs_close(fd)
+        if not synced or not closed then return nil, sync_err or close_err end
+    end
+    return tls_sync_directory(directory)
+end
+
+local function tls_generate_master_identity(on_complete)
+    local parent_ok, parent_err = tls_safe_directory(TLS_PARENT)
+    if not parent_ok then return on_complete(false, parent_err) end
+    -- Prevent long-lived identities with a firmware clock at epoch.
+    if os.time() < 1704067200 then
+        return on_complete(false, "device clock must be set before creating TLS identity")
+    end
+    local cleared, clear_err = tls_cleanup_stage()
+    if not cleared then return on_complete(false, clear_err) end
+    local existing, existing_err = tls_path_info(TLS_DIRECTORY)
+    if existing == nil then return on_complete(false, existing_err) end
+    if existing then
+        local ok, err = tls_safe_directory(TLS_DIRECTORY)
+        if not ok then return on_complete(false, err) end
+        -- An empty TLS directory is not an identity. rmdir succeeds only
+        -- when it is truly empty; it never deletes unknown data.
+        local found_any = false
+        for _, filename in ipairs({"ca.crt", "master.crt", "master.key", "ca.key"}) do
+            local info, info_err = tls_path_info(TLS_DIRECTORY .. "/" .. filename)
+            if info == nil then return on_complete(false, info_err) end
+            if info then found_any = true end
+        end
+        if not found_any then
+            local removed, remove_err = uv.fs_rmdir(TLS_DIRECTORY)
+            if not removed then
+                return on_complete(false, "TLS directory has unknown contents: " ..
+                    tostring(remove_err))
+            end
+            local synced, sync_err = tls_sync_directory(TLS_PARENT)
+            if not synced then return on_complete(false, sync_err) end
+            existing = false
+        end
+    end
+    if existing then
+        for _, item in ipairs({
+            {"ca.crt", false}, {"master.crt", false},
+            {"master.key", true}
+        }) do
+            local good, file_err = tls_check_regular(
+                TLS_DIRECTORY .. "/" .. item[1], item[2])
+            if not good then return on_complete(false, file_err) end
+        end
+        local key_info, key_err = tls_path_info(TLS_DIRECTORY .. "/ca.key")
+        if key_info == nil then return on_complete(false, key_err) end
+        if key_info then
+            local good, file_err = tls_check_regular(TLS_DIRECTORY .. "/ca.key", true)
+            if not good then return on_complete(false, file_err) end
+        end
+        -- Validate the CA chain. ssl.newcontext subsequently checks key/cert.
+        return tls_openssl({"verify", "-CAfile", TLS_CA_FILE,
+            "-purpose", "sslserver", TLS_CERTIFICATE_FILE}, on_complete)
+    end
+
+    local ips, ip_err = tls_get_device_ips()
+    if not ips then return on_complete(false, ip_err) end
+    local created, create_err = uv.fs_mkdir(TLS_STAGE, tonumber("700", 8))
+    if not created then return on_complete(false, create_err) end
+    local ok1, err1 = tls_write_exclusive(TLS_STAGE .. "/req.cnf",
+        "[req]\ndistinguished_name=dn\n[dn]\n")
+    local ext = "[v3_server]\n" ..
+        "basicConstraints=critical,CA:FALSE\n" ..
+        "keyUsage=critical,digitalSignature,keyEncipherment\n" ..
+        "extendedKeyUsage=serverAuth\n" ..
+        "subjectAltName=" ..
+        table.concat((function()
+            local names = {}
+            for _, ip in ipairs(ips) do names[#names + 1] = "IP:" .. ip end
+            return names
+        end)(), ",") .. "\n"
+    local ok2, err2 = tls_write_exclusive(TLS_STAGE .. "/server_ext.cnf", ext)
+    if not ok1 or not ok2 then
+        return on_complete(false, tostring(err1 or err2))
+    end
+    local commands = {
+        {"req", "-x509", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-sha256", "-days", "3650", "-batch",
+            "-config", TLS_STAGE .. "/req.cnf", "-subj", "/CN=Barionet Flexa Local CA",
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout", TLS_STAGE .. "/ca.key", "-out", TLS_STAGE .. "/ca.crt"},
+        {"req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+            "-batch", "-config", TLS_STAGE .. "/req.cnf",
+            "-subj", "/CN=" .. ips[1],
+            "-keyout", TLS_STAGE .. "/master.key",
+            "-out", TLS_STAGE .. "/master.csr"},
+        {"x509", "-req", "-in", TLS_STAGE .. "/master.csr",
+            "-CA", TLS_STAGE .. "/ca.crt", "-CAkey", TLS_STAGE .. "/ca.key",
+            "-CAcreateserial", "-days", "825", "-sha256",
+            "-extfile", TLS_STAGE .. "/server_ext.cnf", "-extensions", "v3_server",
+            "-out", TLS_STAGE .. "/master.crt"},
+        {"verify", "-CAfile", TLS_STAGE .. "/ca.crt", "-purpose",
+            "sslserver", "-verify_ip", ips[1], TLS_STAGE .. "/master.crt"},
+        {"x509", "-in", TLS_STAGE .. "/master.crt", "-noout",
+            "-checkend", "86400"}
+    }
+    local function advance(i)
+        if i <= #commands then
+            tls_openssl(commands[i], function(success, failure)
+                if not success then
+                    return on_complete(false, "OpenSSL step " .. i .. ": " ..
+                        tostring(failure))
+                end
+                if i == 1 then
+                    local fixed = uv.fs_chmod(TLS_STAGE .. "/ca.key", tonumber("600", 8))
+                    if not fixed then return on_complete(false, "cannot secure CA key") end
+                elseif i == 2 then
+                    local fixed = uv.fs_chmod(TLS_STAGE .. "/master.key", tonumber("600", 8))
+                    if not fixed then return on_complete(false, "cannot secure server key") end
+                end
+                advance(i + 1)
+            end)
+            return
+        end
+        -- Remove auxiliary data; only CA+server material is committed.
+        for _, name in ipairs({"req.cnf", "server_ext.cnf", "master.csr", "ca.srl"}) do
+            local path = TLS_STAGE .. "/" .. name
+            local info, err = tls_path_info(path)
+            if info == nil then return on_complete(false, err) end
+            if info then
+                if info.type ~= "file" or info.uid ~= 0 then
+                    return on_complete(false, "unsafe staging auxiliary")
+                end
+                local removed, remove_err = uv.fs_unlink(path)
+                if not removed then return on_complete(false, remove_err) end
+            end
+        end
+        -- Certificate files can be world-readable; private keys cannot.
+        for _, name in ipairs({"ca.crt", "master.crt"}) do
+            local changed, change_err = uv.fs_chmod(
+                TLS_STAGE .. "/" .. name, tonumber("644", 8))
+            if not changed then return on_complete(false, change_err) end
+        end
+        local safe, safe_err = tls_check_new_files(TLS_STAGE)
+        if not safe then return on_complete(false, safe_err) end
+        local absent, absent_err = tls_path_info(TLS_DIRECTORY)
+        if absent ~= false then
+            return on_complete(false, absent_err or "TLS identity appeared during creation")
+        end
+        local synced, sync_err = tls_sync_directory(TLS_PARENT)
+        if not synced then return on_complete(false, sync_err) end
+        local moved, move_err = uv.fs_rename(TLS_STAGE, TLS_DIRECTORY)
+        if not moved then return on_complete(false, move_err) end
+        local durable, durable_err = tls_sync_directory(TLS_PARENT)
+        if not durable then return on_complete(false, durable_err) end
+        log("Master TLS: new device identity generated and preserved")
+        log("Master TLS: SAN IPv4 addresses: " .. table.concat(ips, ", "))
+        return on_complete(true)
+    end
+    advance(1)
 end
 
 local function create_tls_server_context()
@@ -599,9 +1717,14 @@ local function open_access()
         -- Prepare the shutdown before attempting activation.
         RELAY_TIMER:stop()
 
-        RELAY_TIMER:start(CONFIG.unlock_time_ms, 0, function()
-            deactivate_door_relay(true)
-        end)
+        local timer_started, timer_error =
+            RELAY_TIMER:start(CONFIG.unlock_time_ms, 0, function()
+                deactivate_door_relay(true)
+            end)
+        if not timer_started then
+            error("Could not schedule relay shutdown: " ..
+                tostring(timer_error), 0)
+        end
 
         -- Until a successful shutdown, treat the relay as possibly active.
         activation_attempted = true
@@ -1110,7 +2233,7 @@ local function request_authorization(
             api_key = CONFIG.api_key,
             use_https = CONFIG.use_https,
             ca_file = TLS_CA_FILE,
-            master_fingerprint = TLS_MASTER_CERT_SHA256
+            master_fingerprint = CONFIG.tls_master_cert_sha256
         }
     )
 
@@ -1143,6 +2266,114 @@ local function request_authorization(
 
     start_next_authorization()
 end
+
+-- HTTPS door events must verify the same exact Master certificate pin as
+-- badge authorizations. Run the network exchange outside the main Lua loop.
+-- This worker runs in a separate Lua state (no captured upvalues).
+local function https_door_event_network_worker(settings_json, body)
+    local connection
+    local ok, result = pcall(function()
+        local socket = require("socket")
+        local ssl = require("ssl")
+        local cjson = require("cjson")
+        local settings = cjson.decode(settings_json)
+
+        local tcp, tcp_error = socket.tcp()
+        if not tcp then
+            error("Could not create door event TCP socket: "
+                .. tostring(tcp_error), 0)
+        end
+        connection = tcp
+        tcp:settimeout(3)
+
+        local connected, connect_error = tcp:connect(
+            settings.master_address, settings.master_port)
+        if not connected then
+            error("Could not connect to master for door event: "
+                .. tostring(connect_error), 0)
+        end
+
+        local context, context_error = ssl.newcontext({
+            mode = "client",
+            protocol = "tlsv1_2",
+            cafile = settings.ca_file,
+            verify = "peer",
+            options = "all"
+        })
+        if not context then
+            error("Door event TLS context error: "
+                .. tostring(context_error), 0)
+        end
+
+        local tls_client, wrap_error = ssl.wrap(tcp, context)
+        if not tls_client then
+            error("Door event TLS wrap failed: "
+                .. tostring(wrap_error), 0)
+        end
+        connection = tls_client
+        tls_client:settimeout(3)
+
+        local handshake_ok, handshake_error = tls_client:dohandshake()
+        if not handshake_ok then
+            error("Door event TLS handshake failed: "
+                .. tostring(handshake_error), 0)
+        end
+
+        local certificate = tls_client:getpeercertificate()
+        if not certificate then
+            error("Door event TLS certificate missing", 0)
+        end
+        local fingerprint = certificate:digest("sha256")
+        if not fingerprint or fingerprint:lower()
+            ~= settings.master_fingerprint then
+            error("Door event TLS unexpected master certificate", 0)
+        end
+
+        -- No application data is sent before CA + certificate pin checks.
+        local request =
+            "POST /api/v1/door/event HTTP/1.1\r\n"
+            .. "Host: " .. settings.master_address .. ":"
+            .. tostring(settings.master_port) .. "\r\n"
+            .. "X-API-Key: " .. settings.api_key .. "\r\n"
+            .. "Content-Type: application/json\r\n"
+            .. "Content-Length: " .. tostring(#body) .. "\r\n"
+            .. "Connection: close\r\n"
+            .. "\r\n"
+            .. body
+
+        local sent, send_error = tls_client:send(request)
+        if not sent or sent ~= #request then
+            error("Door event HTTPS send failed: "
+                .. tostring(send_error or "incomplete request"), 0)
+        end
+
+        local response_line, response_error = tls_client:receive("*l")
+        if not response_line then
+            error("Door event HTTPS response failed: "
+                .. tostring(response_error), 0)
+        end
+        local status = tonumber(response_line:match(
+            "^HTTP/%d+%.%d+%s+(%d%d%d)%s"))
+        if not status or status < 200 or status >= 300 then
+            error("Door event HTTPS returned HTTP "
+                .. tostring(status), 0)
+        end
+        return true
+    end)
+
+    if connection then
+        pcall(function() connection:close() end)
+    end
+
+    if not ok then
+        return false, tostring(result)
+    end
+    return result == true, ""
+end
+
+local pending_https_door_events = 0
+local pending_https_door_workers = {}
+local MAX_PENDING_HTTPS_DOOR_EVENTS = 8
 
 send_door_event_to_master = function(event_type, result, authorization_source, authorization_reader)
     local state = nil
@@ -1192,15 +2423,64 @@ send_door_event_to_master = function(event_type, result, authorization_source, a
 
     local body = cjson.encode(event)
 
-    local protocol =
-        CONFIG.use_https
-        and "https://"
-        or "http://"
+    if CONFIG.use_https then
+        if pending_https_door_events >= MAX_PENDING_HTTPS_DOOR_EVENTS then
+            log("Door event HTTPS queue full: event not sent")
+            return
+        end
 
-    local master_api_port =
-        CONFIG.use_https
-        and HTTPS_API_PORT
-        or CONFIG.master_port
+        local encoded_ok, settings_json = pcall(cjson.encode, {
+            master_address = CONFIG.master_address,
+            master_port = HTTPS_API_PORT,
+            api_key = CONFIG.api_key,
+            ca_file = TLS_CA_FILE,
+            master_fingerprint = CONFIG.tls_master_cert_sha256
+        })
+        if not encoded_ok then
+            log("Could not prepare HTTPS door event request")
+            return
+        end
+
+        local worker
+        local created, worker_or_error = pcall(
+            uv.new_work,
+            https_door_event_network_worker,
+            function(delivered, message)
+                pending_https_door_workers[worker] = nil
+                pending_https_door_events =
+                    pending_https_door_events - 1
+                if delivered then
+                    log("Door event sent to master: "
+                        .. event_type
+                        .. " | door: " .. tostring(CONFIG.door_number))
+                else
+                    log("Door event delivery to master failed: "
+                        .. event_type .. " | " .. tostring(message))
+                end
+            end
+        )
+        if not created or not worker_or_error then
+            log("Could not create HTTPS door event worker")
+            return
+        end
+
+        worker = worker_or_error
+        pending_https_door_workers[worker] = true
+        pending_https_door_events = pending_https_door_events + 1
+        local queued_ok, queued = pcall(function()
+            return worker:queue(settings_json, body)
+        end)
+        if not queued_ok or not queued then
+            pending_https_door_workers[worker] = nil
+            pending_https_door_events = pending_https_door_events - 1
+            log("Could not queue HTTPS door event request")
+        end
+        return
+    end
+
+    -- Preserve the existing curl-based HTTP behaviour for legacy Slaves.
+    local protocol = "http://"
+    local master_api_port = CONFIG.master_port
 
     local url =
         protocol
@@ -1219,11 +2499,6 @@ send_door_event_to_master = function(event_type, result, authorization_source, a
         "--header", "X-API-Key: " .. CONFIG.api_key,
         "--data-binary", "@-"
     }
-
-    if CONFIG.use_https then
-        table.insert(curl_args, "--cacert")
-        table.insert(curl_args, TLS_CA_FILE)
-    end
 
     table.insert(curl_args, url)
     local stdin_pipe = uv.new_pipe(false)
@@ -2181,6 +3456,33 @@ local function handle_authorization_client(client, admin_origin)
     local method, path, http_version =
         request_line:match("^(%S+)%s+(%S+)%s+(%S+)$")
 
+    -- Private gateway health check. The lighttpd rule only proxies this
+    -- path for connections from 127.0.0.1, and it cannot access data.
+    if admin_origin ~= nil and method == "GET" and type(path) == "string" then
+        local challenge = path:match("^/__access_control_probe_v204%?c=(%x+)$")
+        if challenge and #challenge == 32 and
+            challenge:match("^[0-9a-f]+$") then
+            local body = "ACCESS_CONTROL_PROBE_V204:" .. challenge
+            send_authorization_data(client,
+                "HTTP/1.1 200 OK\r\n" ..
+                "Content-Type: text/plain\r\n" ..
+                "Cache-Control: no-store\r\n" ..
+                "Content-Length: " .. #body .. "\r\n" ..
+                "Connection: close\r\n\r\n" .. body)
+            return
+        end
+    end
+    if admin_origin ~= nil and not ADMIN_PROXY_READY then
+        local body = '{"error":"administration unavailable"}'
+        send_authorization_data(client,
+            "HTTP/1.1 503 Service Unavailable\r\n" ..
+            "Content-Type: application/json\r\n" ..
+            "Cache-Control: no-store\r\n" ..
+            "Content-Length: " .. #body .. "\r\n" ..
+            "Connection: close\r\n\r\n" .. body)
+        return
+    end
+
     local api_key = headers["x-api-key"]
 
     if admin_origin ~= nil then
@@ -2251,6 +3553,7 @@ local function handle_authorization_client(client, admin_origin)
         send_authorization_data(client, error_response)
         return
     end
+
 
     local content_length = 0
     local length_header = headers["content-length"]
@@ -3286,14 +4589,6 @@ local function main()
             log("Failed to start HTTP authorization API")
         end
 
-        https_authorization_server,
-        https_tls_context =
-            start_https_authorization_server()
-
-        if not https_authorization_server then
-            log("Failed to start HTTPS authorization API")
-        end
-
         local admin_start_ok, admin_result, admin_error =
             pcall(start_admin_server)
 
@@ -3345,15 +4640,27 @@ local function main()
     end
 
     local https_authorization_poller = nil
+    local function start_master_https_listener()
+        https_authorization_server,
+        https_tls_context = start_https_authorization_server()
+        if not https_authorization_server then
+            log("Failed to start HTTPS authorization API")
+            return
+        end
 
-    if https_authorization_server then
         local https_server_fd =
             https_authorization_server:getfd()
 
-        https_authorization_poller =
-            assert(uv.new_poll(https_server_fd))
+        local poller, poll_error = uv.new_poll(https_server_fd)
+        if not poller then
+            log("HTTPS poller unavailable: " .. tostring(poll_error))
+            https_authorization_server:close()
+            https_authorization_server = nil
+            return
+        end
+        https_authorization_poller = poller
 
-        https_authorization_poller:start(
+        local poll_started, poll_start_error = https_authorization_poller:start(
             "r",
             function(err, events)
                 if err then
@@ -3378,6 +4685,13 @@ local function main()
                 end
             end
         )
+        if not poll_started then
+            log("HTTPS poller start failed: " .. tostring(poll_start_error))
+            https_authorization_poller:close()
+            https_authorization_poller = nil
+            https_authorization_server:close()
+            https_authorization_server = nil
+        end
     end
 
     local admin_poller = nil
@@ -3767,6 +5081,48 @@ local function main()
                 end
             end)
         end)
+    end
+
+    -- Run after all event handlers have been registered.
+    local proxy_start_timer = uv.new_timer()
+    proxy_start_timer:start(0, 0, function()
+        proxy_start_timer:stop()
+        proxy_start_timer:close()
+        local ok, err = pcall(proxy_manage, admin_poller ~= nil)
+        if not ok then
+            ADMIN_PROXY_READY = false
+            log("Administrative proxy manager failed: " .. tostring(err))
+        end
+    end)
+
+    if CONFIG.role == "master" then
+        local tls_start_timer, timer_err = uv.new_timer()
+        if not tls_start_timer then
+            log("Master TLS: cannot create startup timer: " .. tostring(timer_err))
+        else
+            local started, start_err = tls_start_timer:start(0, 0, function()
+                tls_start_timer:stop()
+                tls_start_timer:close()
+                local ok, provision_err = pcall(tls_generate_master_identity,
+                    function(ready, reason)
+                        if ready then
+                            start_master_https_listener()
+                        else
+                            log("Master TLS unavailable: " .. tostring(reason))
+                            log("HTTPS authorization API remains disabled")
+                        end
+                    end)
+                if not ok then
+                    log("Master TLS: provisioning handler error: " ..
+                        tostring(provision_err))
+                end
+            end)
+            if not started then
+                tls_start_timer:close()
+                log("Master TLS: could not schedule provisioning: " ..
+                    tostring(start_err))
+            end
+        end
     end
 
     uv.run()
