@@ -2,7 +2,9 @@
 
 Aplicação Lua de controlo de acessos para o Barionet M82, integrada no Flexa e baseada na especificação `barionet_m82_access_control_spec`.
 
-**Versão candidata 2.0.4 (pré-release, não aprovada para produção):** mantém o `main.lua` validado na RC3 (SHA-256 `c8a7269c29bdb7b5eb29ffb614e1c8a2745757930f9179bdd352a65f8580b14b`). Inclui provisionamento automático da identidade TLS de um Master novo, pinning SHA-256 nas comunicações HTTPS do Slave e gestão condicional do proxy administrativo. A reinstalação da RC3 através do Flexa foi validada no Slave `.61`, com preservação da configuração e dos certificados TLS. Continua pendente a validação de uma instalação completamente limpa num dispositivo novo. O HTTPS da Web UI administrativa é opcional e não está incluído no âmbito desta release.
+Projeto desenvolvido no estágio curricular da Licenciatura em Engenharia Informática (Escola Superior de Tecnologia e Gestão — Universidade Politécnica da Guarda), na BACODE ENGINEERING, entre 15 de setembro e 6 de novembro de 2026, e descrito no relatório de estágio «Sistema de Controlo de Acessos Baseado em Barionet M82 e Flexa». O repositório inclui também o manual de utilizador, em inglês (`Barionet_M82_Access_Control_User_Manual.pdf` e `.docx`).
+
+**Versão candidata 2.0.4 (pré-release, não aprovada para produção):** mantém o `main.lua` validado na RC3 (SHA-256 `c8a7269c29bdb7b5eb29ffb614e1c8a2745757930f9179bdd352a65f8580b14b`). Inclui provisionamento automático da identidade TLS de um Master novo, pinning SHA-256 nas comunicações HTTPS do Slave e gestão condicional do proxy administrativo. A reinstalação da RC3 através do Flexa foi validada no Slave `.61`, com preservação da configuração e dos certificados TLS. A 3 e 4 de novembro de 2026, a versão candidata foi instalada através do Flexa num Barionet M82 reposto como dispositivo novo, com funcionamento confirmado, incluindo após reinício. Continua pendente a instalação física definitiva numa porta. O HTTPS da Web UI administrativa é opcional e não está incluído no âmbito desta release.
 
 O sistema centraliza cartões e permissões num Master e permite controlar até oito portas, com dois leitores Wiegand por porta.
 
@@ -92,7 +94,7 @@ O exemplo deve ser revisto antes da instalação. Não representa automaticament
 | `door_contact_enabled`, `door_contact_input`, `door_contact_active_state`          | Monitorização do contacto e interpretação do seu estado.                                                                                                                     |
 | `request_to_exit_enabled`, `request_to_exit_input`, `request_to_exit_active_state` | Monitorização do REX e nível ativo.                                                                                                                                          |
 | `door_open_timeout_ms`, `alarm_relay_enabled`                                      | Prazo de porta aberta e utilização do alarme.                                                                                                                                |
-| `learning_mode`                                                                    | Ativação do modo de aprendizagem de credenciais.                                                                                                                             |
+| `learning_mode`                                                                    | Ativação do modo de configuração automática (*learning mode*): inscrição de cartões ainda não registados.                                                                    |
 | `loki_enabled`, `loki_url`, `log_door_events_to_loki`                              | Envio de eventos para Loki.                                                                                                                                                  |
 
 As entradas de contacto e REX são configuráveis; os valores por defeito são Input 1 e Input 2, respetivamente. A polaridade deve corresponder à instalação.
@@ -139,7 +141,7 @@ A comunicação Slave/Master utiliza HTTPS na porta 8443 na instalação ensaiad
 
 ### Inscrição de credenciais
 
-Com `learning_mode` ativo no Master, um pedido de acesso com um ID desconhecido cria uma credencial com nome vazio e permissão nas oito portas. Após a inscrição, desativa o learning mode e ajusta o nome e as permissões na página Cards.
+Com o modo de configuração automática (`learning_mode`) ativo no Master, um pedido de acesso com um ID desconhecido cria uma credencial com nome vazio e permissão nas oito portas. Os cartões já registados mantêm as suas permissões. Após a inscrição, desativa o modo e ajusta o nome e as permissões na página Cards.
 
 A rota `/api/v1/badges/update` devolve `404` se o ID não existir; não serve para inscrever cartões.
 
@@ -230,7 +232,7 @@ A configuração automática do reverse proxy continua a encaminhar as rotas `/a
 3. Configura um Master e os restantes equipamentos como Slaves.
 4. Define os leitores, o modo da porta, os inputs e os tempos de cada equipamento.
 5. Prepara os certificados antes de ativar HTTPS nos Slaves.
-6. Inscreve as credenciais através do learning mode no Master, desativa-o após a inscrição e ajusta as permissões na página Cards.
+6. Inscreve as credenciais através do modo de configuração automática (`learning_mode`) no Master, desativa-o após a inscrição e ajusta as permissões na página Cards.
 
 No terminal SSH do equipamento, verifica a sintaxe sem iniciar a aplicação:
 
@@ -258,7 +260,7 @@ O serviço gere o processo Lua. Não inicies uma segunda instância de `main.lua
 | `config.json`         | Configuração local, excluída do Git.           |
 | `web_ui/`             | Páginas e menu da interface.                   |
 
-O ZIP inclui apenas `config.example.json`, com valores ilustrativos; **não inclui** `config.json` de qualquer equipamento. A reinstalação RC3 no dispositivo de ensaio `.61` preservou `config.json`, a base de cartões e os ficheiros TLS existentes. Esta evidência não substitui uma instalação genuinamente limpa nem prova todas as trajetórias de atualização a partir de versões anteriores. Não incluir `config.json` real, base de cartões, chaves privadas ou evidências de testes.
+O ZIP inclui apenas `config.example.json`, com valores ilustrativos; **não inclui** `config.json` de qualquer equipamento. A reinstalação RC3 no dispositivo de ensaio `.61` preservou `config.json`, a base de cartões e os ficheiros TLS existentes. A instalação num Barionet M82 reposto como dispositivo novo foi validada a 3–4/11/2026, mas estas evidências não provam todas as trajetórias de atualização a partir de versões anteriores. Não incluir `config.json` real, base de cartões, chaves privadas ou evidências de testes.
 
 O comando seguinte cria uma pasta temporária e gera o ZIP apenas com os ficheiros explicitamente selecionados. O `config.json` local do projeto não é incluído nem alterado.
 
@@ -338,7 +340,7 @@ O ficheiro `config.example.json` contém apenas valores demonstrativos, sem segr
 
 Os ficheiros devem ficar na raiz do ZIP, sem uma pasta exterior. O comando inclui `lighttpd/access_control_proxy.conf`; no Master, a aplicação candidata tenta gerir automaticamente o ficheiro de configuração ativo após o arranque.
 
-Antes de atualizar um equipamento existente, guardar a sua configuração e confirmar como o instalador Flexa trata o `config.json` já existente no dispositivo. O ZIP não inclui `config.json`; a preservação foi testada na reinstalação RC3 em `.61`, mas não numa instalação genuinamente limpa ou em todas as versões anteriores.
+Antes de atualizar um equipamento existente, guardar a sua configuração e confirmar como o instalador Flexa trata o `config.json` já existente no dispositivo. O ZIP não inclui `config.json`; a preservação foi testada na reinstalação RC3 em `.61` e a instalação num Barionet M82 reposto como novo foi validada a 3–4/11/2026, mas não foram ensaiadas todas as versões anteriores.
 
 ## Evidências de ensaio do RC3 (bancada, 29–30/10/2026)
 
@@ -346,15 +348,20 @@ Antes de atualizar um equipamento existente, guardar a sua configuração e conf
 - **Contacto da porta:** abertura autorizada e fecho na porta 3, com eventos `door_open` e `door_closed` recebidos no Master; sem alarme indevido. Os ensaios de alarme, porta mantida aberta e REX foram realizados anteriormente ao restauro do Slave.
 - **Master de ensaio `.61`:** criação automática de identidade TLS, acesso administrativo Cards/Logs através do proxy V2, reinício completo, reinstalação RC3 via Flexa, preservação de configuração/dados/certificados e ensaios de recuperação de proxy/TLS.
 - **Master original `.88`:** manteve-se funcional com o encaminhamento legado V1; os ensaios de migração automática V1→V2 não foram considerados concluídos.
-- **Âmbito:** os ensaios de bancada não equivalem a uma instalação genuinamente limpa, à validação da Web UI em HTTPS ou aos testes de aceitação na instalação física definitiva.
+- **Âmbito:** os ensaios de bancada não equivalem à validação da Web UI em HTTPS nem aos testes de aceitação na instalação física definitiva.
+
+## Validação final (3–4/11/2026)
+
+- A versão candidata 2.0.4 foi instalada através do Flexa num Barionet M82 reposto como dispositivo novo, depois de uma cópia de segurança do seu estado anterior.
+- O formulário de configuração ficou disponível e, depois de configurada, a aplicação funcionou, incluindo após um reinício do equipamento.
+- O envio de eventos para o Loki só foi restabelecido depois de atualizar, no Master, o endereço do computador que alojava o serviço, entretanto alterado.
 
 ## Limitações e trabalho pendente
 
 - A Web UI administrativa funciona em HTTP com autenticação Digest, sem cifragem do tráfego. A implementação de HTTPS administrativo é uma melhoria opcional futura, fora do âmbito da versão 2.0.4.
-- Validar uma instalação genuinamente limpa do ZIP num dispositivo novo, incluindo a criação inicial de `config.json` a partir do SDF; a reinstalação RC3 em `.61` com preservação dos dados já foi testada.
 - Verificar num dispositivo sem configuração anterior a ativação automática do proxy, a sonda local e as condições de rollback. No `.61`, a ativação do proxy V2 e os cenários simulados de recuperação de transações interrompidas já passaram.
 - Concluir a instalação física definitiva e os testes de aceitação pendentes; os ensaios de bancada não substituem T-185 e T-186.
-- Validar também o comportamento *fail-closed* numa instalação genuinamente limpa. No `.61` já passaram os testes de recusa por pin incorreto, API key incorreta e indisponibilidade do Master, seguidos de recuperação e autorização normal.
+- Validar o comportamento *fail-closed* num dispositivo sem configuração anterior. No `.61` já passaram os testes de recusa por pin incorreto, API key incorreta e indisponibilidade do Master, seguidos de recuperação e autorização normal.
 - Validação do procedimento de renovação dos certificados no ambiente utilizado.
 - Suporte Wiegand limitado aos formatos e à gama de identificações descritos acima.
 
